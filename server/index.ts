@@ -27,10 +27,9 @@ const PORT = Number(process.env.PORT || 3456);
 const db = createDatabase();
 const app = createApp(db);
 
-app.listen(PORT, () => {
-  console.log(`\n⚡ CashKit Studio Server đang chạy tại: http://localhost:${PORT}`);
-  console.log(`   - Admin Demo:  admin@cashkit.vn / Admin@123456`);
-  console.log(`   - Seller Demo: seller@cashkit.vn / Seller@123456`);
-  console.log(`   - Demo Store:  http://localhost:${PORT}/u/cashkit`);
-  console.log(`   - Demo VietQR: http://localhost:${PORT}/pay/INV-DEMO-01\n`);
+app.listen(PORT, '0.0.0.0', () => {
+  console.log(`\n⚡ CashKit Studio Server đang chạy trên cổng ${PORT} (DEMO_MODE=${process.env.DEMO_MODE === 'false' ? 'false' : 'true'})`);
+  console.log(`   - Trang chủ:   http://localhost:${PORT}`);
+  console.log(`   - Bio-Store:   http://localhost:${PORT}/u/cashkit`);
+  console.log(`   - Hóa đơn QR:  http://localhost:${PORT}/pay/INV-DEMO-01\n`);
 });
