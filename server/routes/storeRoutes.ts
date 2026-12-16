@@ -5,6 +5,7 @@ import {
   getJwtSecret,
   isPaidPlan,
   requireAuth,
+  toSafeUser,
   type AuthedRequest,
   type SafeUser,
   type UserRow,
@@ -24,6 +25,7 @@ import {
 import { buildVietQrUrl, formatTransferMemoForBank, generateCode, getBankByBin } from '../vietqr.ts';
 import { getDigitalProductFile } from '../digitalProducts.ts';
 import { settleStoreOrder } from './billingRoutes.ts';
+import { recordAutoOrderShieldCheck } from './shieldRoutes.ts';
 
 function resolveDeliveryUrl(orderCode: string, rawUrl: string): string {
   if (rawUrl.trim().toLowerCase().startsWith('internal://')) {
@@ -842,6 +844,26 @@ export function createStoreRouter(db: DatabaseSync): Router {
       const order = db
         .prepare('SELECT * FROM store_orders WHERE id = ?')
         .get(Number(ins.lastInsertRowid)) as unknown as StoreOrderRow;
+
+      // Auto-trigger real-time Shield fraud check & SSE/Telegram alert for store owner when new order arrives
+      const storeOwnerRow = db
+        .prepare('SELECT * FROM users WHERE id = ?')
+        .get(profile.user_id) as unknown as UserRow | undefined;
+      if (storeOwnerRow) {
+        void recordAutoOrderShieldCheck(
+          db,
+          toSafeUser(storeOwnerRow),
+          'bio_store_order',
+          `Đơn hàng mới Bio-Store (${product.title})`,
+          {
+            orderSn: orderCode,
+            recipientName: cleanBuyerName,
+            phone: cleanBuyerContact,
+            codAmountVnd: product.price_vnd,
+            rawNote: `Đặt mua: ${product.title}`,
+          }
+        ).catch(() => {});
+      }
 
       res.status(201).json(buildCheckoutResponse(order, false));
     }

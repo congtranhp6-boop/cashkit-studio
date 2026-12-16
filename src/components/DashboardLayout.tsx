@@ -1,6 +1,9 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import {
+  AlertTriangle,
+  BellOff,
+  BellRing,
   BookOpen,
   Crown,
   ExternalLink,
@@ -15,11 +18,64 @@ import {
   Sparkles,
   Store,
   Users,
+  Video,
   X,
   Zap,
 } from 'lucide-react';
 import { useAuth } from '../lib/authContext';
 import { DICT } from '../lib/i18n';
+
+interface IncomingShieldAlert {
+  id: number;
+  source: string;
+  order_sn: string;
+  buyer_username: string;
+  recipient_name: string;
+  phone_masked: string;
+  cod_amount_vnd: number;
+  risk_score: number;
+  risk_level: 'low' | 'medium' | 'high';
+  reasons: string[];
+  created_at: number;
+}
+
+function playGlobalAlertSound(highRisk: boolean, speakText?: string) {
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    if (AudioCtx) {
+      const ctx = new AudioCtx();
+      const pulses = highRisk ? [880, 660, 920] : [640, 760];
+      pulses.forEach((freq, idx) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = highRisk ? 'sawtooth' : 'sine';
+        osc.frequency.value = freq;
+        gain.gain.setValueAtTime(0.08, ctx.currentTime + idx * 0.2);
+        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + idx * 0.2 + 0.18);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(ctx.currentTime + idx * 0.2);
+        osc.stop(ctx.currentTime + idx * 0.2 + 0.19);
+      });
+    }
+  } catch {
+    // ignore autoplay restriction
+  }
+
+  if (speakText && localStorage.getItem('ck_voice_shield') !== 'off' && 'speechSynthesis' in window) {
+    try {
+      window.speechSynthesis.cancel();
+      const utter = new SpeechSynthesisUtterance(speakText);
+      utter.lang = 'vi-VN';
+      utter.rate = 1.05;
+      window.speechSynthesis.speak(utter);
+    } catch {
+      // ignore TTS errors
+    }
+  }
+}
 
 export function DashboardLayout({ children }: { children: React.ReactNode }) {
   const { user, lang, setLang, logout, openUpgradeModal } = useAuth();
@@ -27,6 +83,83 @@ export function DashboardLayout({ children }: { children: React.ReactNode }) {
   const location = useLocation();
   const navigate = useNavigate();
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [autoShieldOn, setAutoShieldOn] = useState(
+    () => localStorage.getItem('ck_auto_shield') !== 'off'
+  );
+  const [globalAlert, setGlobalAlert] = useState<IncomingShieldAlert | null>(null);
+
+  // Register PWA Service Worker for background notifications
+  useEffect(() => {
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('/sw.js').catch(() => {});
+    }
+  }, []);
+
+  // Always-on real-time SSE listener across every page in /app/*
+  useEffect(() => {
+    if (!user || !autoShieldOn) return;
+    const es = new EventSource('/api/shield/alerts/stream', { withCredentials: true });
+
+    const onShieldAlert = (ev: MessageEvent) => {
+      try {
+        const alert = JSON.parse(ev.data) as IncomingShieldAlert;
+        window.dispatchEvent(new CustomEvent('ck-shield-alert', { detail: alert }));
+
+        const isAutoSource =
+          alert.source === 'banhang_extension' ||
+          alert.source === 'mobile_app' ||
+          alert.source === 'shopee_open_api' ||
+          alert.source === 'bio_store_order';
+
+        if (alert.risk_level === 'high' || (isAutoSource && alert.risk_score >= 35)) {
+          setGlobalAlert(alert);
+          const speech =
+            alert.risk_level === 'high'
+              ? `Cảnh báo CashKit! Đơn hàng mới ${alert.order_sn ? alert.order_sn.slice(-6) : ''} có nguy cơ bom hoặc tráo hàng ${alert.risk_score} điểm. Vui lòng kiểm tra và quay video đóng gói!`
+              : `Lưu ý CashKit! Đơn hàng mới ${alert.order_sn ? alert.order_sn.slice(-6) : ''} có rủi ro ${alert.risk_score} điểm, nên nhắn xác nhận trước khi gửi.`;
+          playGlobalAlertSound(alert.risk_level === 'high', speech);
+
+          if ('Notification' in window && Notification.permission === 'granted') {
+            const title =
+              alert.risk_level === 'high'
+                ? `🚨 CẢNH BÁO ĐỎ BOM/TRÁO (${alert.risk_score}/100)`
+                : `⚠️ CẦN XÁC NHẬN ĐƠN MỚI (${alert.risk_score}/100)`;
+            const body = `${alert.order_sn ? `Mã đơn: ${alert.order_sn} · ` : ''}${alert.reasons?.[0] || ''}`;
+            if ('serviceWorker' in navigator) {
+              navigator.serviceWorker.ready
+                .then((reg) =>
+                  reg.showNotification(title, {
+                    body,
+                    data: { url: `/app/shield?tab=camera&order=${encodeURIComponent(alert.order_sn || '')}` },
+                  })
+                )
+                .catch(() => new Notification(title, { body }));
+            } else {
+              new Notification(title, { body });
+            }
+          }
+        }
+      } catch {
+        // ignore malformed event
+      }
+    };
+
+    es.addEventListener('shield_alert', onShieldAlert as EventListener);
+    return () => {
+      es.removeEventListener('shield_alert', onShieldAlert as EventListener);
+      es.close();
+    };
+  }, [user, autoShieldOn]);
+
+  const toggleAutoShield = async () => {
+    const next = !autoShieldOn;
+    setAutoShieldOn(next);
+    localStorage.setItem('ck_auto_shield', next ? 'on' : 'off');
+    window.dispatchEvent(new CustomEvent('ck-auto-shield-toggle', { detail: next }));
+    if (next && 'Notification' in window && Notification.permission === 'default') {
+      await Notification.requestPermission().catch(() => {});
+    }
+  };
 
   const navItems: Array<{
     path: string;
@@ -35,7 +168,7 @@ export function DashboardLayout({ children }: { children: React.ReactNode }) {
     badge?: string;
   }> = [
     { path: '/app', label: t.navOverview, icon: LayoutDashboard },
-    { path: '/app/shield', label: t.navShield, icon: ShieldCheck, badge: 'NEW' },
+    { path: '/app/shield', label: t.navShield, icon: ShieldCheck, badge: 'FREE' },
     { path: '/app/studio', label: t.navStudio, icon: ImageIcon, badge: 'HOT' },
     { path: '/app/store', label: t.navStore, icon: Store },
     { path: '/app/invoices', label: t.navInvoices, icon: FileText },
@@ -130,7 +263,7 @@ export function DashboardLayout({ children }: { children: React.ReactNode }) {
                     className={`rounded-md px-1.5 py-0.5 text-[10px] font-bold ${
                       item.badge === 'OWNER'
                         ? 'bg-amber-500/20 text-amber-300'
-                        : item.badge === '35%'
+                        : item.badge === '35%' || item.badge === 'FREE'
                         ? 'bg-emerald-500/20 text-emerald-300'
                         : 'bg-rose-500/20 text-rose-300'
                     }`}
@@ -145,6 +278,26 @@ export function DashboardLayout({ children }: { children: React.ReactNode }) {
       </div>
 
       <div className="space-y-2 border-t border-slate-800 pt-4">
+        <button
+          type="button"
+          onClick={toggleAutoShield}
+          className={`flex w-full items-center justify-between rounded-xl border px-3 py-2 text-[11px] font-bold transition ${
+            autoShieldOn
+              ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/15'
+              : 'border-slate-800 bg-slate-900 text-slate-400 hover:text-slate-200'
+          }`}
+          title="Tự động cảnh báo khi có đơn bom/tráo hàng Shopee (Miễn phí 100%)"
+        >
+          <span className="flex items-center gap-1.5">
+            {autoShieldOn ? (
+              <BellRing className="h-3.5 w-3.5 text-emerald-400" />
+            ) : (
+              <BellOff className="h-3.5 w-3.5 text-slate-500" />
+            )}
+            <span>{autoShieldOn ? 'Auto Cảnh Báo Đơn: BẬT' : 'Auto Cảnh Báo Đơn: TẮT'}</span>
+          </span>
+          <span className="rounded bg-slate-950/60 px-1.5 py-0.5 text-[9px] uppercase">FREE</span>
+        </button>
         {user?.handle && (
           <a
             href={`/u/${user.handle}`}
@@ -231,7 +384,56 @@ export function DashboardLayout({ children }: { children: React.ReactNode }) {
           )}
         </header>
 
-        <main className="mx-auto w-full max-w-7xl flex-1 p-4 sm:p-6 lg:p-8">{children}</main>
+        <main className="mx-auto w-full max-w-7xl flex-1 p-4 sm:p-6 lg:p-8">
+          {globalAlert && (
+            <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border-2 border-rose-500 bg-rose-950/90 px-4 py-3.5 text-rose-100 shadow-2xl">
+              <div className="flex items-start gap-3">
+                <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-rose-400" />
+                <div>
+                  <p className="text-xs font-black uppercase tracking-wide">
+                    🚨 CẢNH BÁO TỰ ĐỘNG — ĐƠN MỚI RỦI RO {globalAlert.risk_score}/100
+                  </p>
+                  <p className="mt-0.5 text-xs text-rose-200">
+                    {globalAlert.order_sn && `Mã đơn: ${globalAlert.order_sn} · `}
+                    {globalAlert.buyer_username && `@${globalAlert.buyer_username} · `}
+                    {globalAlert.reasons?.[0]}
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const ord = globalAlert.order_sn || '';
+                    setGlobalAlert(null);
+                    navigate(`/app/shield?tab=camera&order=${encodeURIComponent(ord)}`);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-xl bg-amber-400 px-3 py-1.5 text-xs font-extrabold text-slate-950"
+                >
+                  <Video className="h-3.5 w-3.5" /> Quay Video Chống Tráo
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setGlobalAlert(null);
+                    navigate('/app/shield');
+                  }}
+                  className="rounded-xl border border-rose-400/50 bg-rose-500/20 px-3 py-1.5 text-xs font-bold text-white"
+                >
+                  Mở Radar
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setGlobalAlert(null)}
+                  className="rounded-xl p-1.5 text-rose-300 hover:bg-rose-900"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+          )}
+          {children}
+        </main>
       </div>
     </div>
   );

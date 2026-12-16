@@ -17,6 +17,45 @@ export const CATEGORY_LABELS: Record<ShieldCategory, string> = {
 export const TELEGRAM_TOKEN_RE = /^\d{6,14}:[A-Za-z0-9_-]{30,60}$/;
 export const TELEGRAM_CHAT_RE = /^-?\d{5,16}$/;
 
+// Bounded in-process real-time SSE pub/sub hub (max 5 live streams per userId)
+type ShieldAlertListener = (alert: Record<string, unknown>) => void;
+const shieldSubscribers = new Map<number, Set<ShieldAlertListener>>();
+const MAX_SSE_PER_USER = 5;
+
+export function subscribeShieldAlerts(
+  userId: number,
+  listener: ShieldAlertListener
+): () => void {
+  let set = shieldSubscribers.get(userId);
+  if (!set) {
+    set = new Set();
+    shieldSubscribers.set(userId, set);
+  }
+  if (set.size >= MAX_SSE_PER_USER) {
+    const oldest = set.values().next().value;
+    if (oldest) set.delete(oldest);
+  }
+  set.add(listener);
+  return () => {
+    const current = shieldSubscribers.get(userId);
+    if (!current) return;
+    current.delete(listener);
+    if (current.size === 0) shieldSubscribers.delete(userId);
+  };
+}
+
+export function publishShieldAlert(userId: number, alert: Record<string, unknown>): void {
+  const set = shieldSubscribers.get(userId);
+  if (!set || set.size === 0) return;
+  for (const listener of set) {
+    try {
+      listener(alert);
+    } catch {
+      // ignore closed stream listener
+    }
+  }
+}
+
 export function sha256Hex(input: string): string {
   return crypto.createHash('sha256').update(input).digest('hex');
 }
@@ -138,6 +177,7 @@ export interface ShieldScanInput {
 export interface ShieldMatchedDetail {
   scope: 'own_shop' | 'community';
   matchType: 'phone_exact' | 'username_exact' | 'masked_tail_name';
+  trusted: boolean;
   category: ShieldCategory;
   categoryLabel: string;
   phoneMasked: string;
@@ -295,12 +335,13 @@ export function evaluateShopeeOrderRisk(
     for (const r of rows) {
       if (seenRowIds.has(r.id)) continue;
       const isOwn = r.reporter_user_id === userId;
-      const isTrustedCommunity = !isOwn && r.share_community === 1 && r.trusted_vote === 1;
-      if (!isOwn && !isTrustedCommunity) continue;
+      const isCommunity = !isOwn && r.share_community === 1;
+      if (!isOwn && !isCommunity) continue;
       seenRowIds.add(r.id);
       matches.push({
         scope: isOwn ? 'own_shop' : 'community',
         matchType,
+        trusted: r.trusted_vote === 1,
         category: (r.category in CATEGORY_LABELS ? r.category : 'bom_hang') as ShieldCategory,
         categoryLabel: CATEGORY_LABELS[r.category] || CATEGORY_LABELS.bom_hang,
         phoneMasked: r.phone_masked || (r.phone_tail2 ? `******${r.phone_tail2}` : ''),
@@ -361,12 +402,18 @@ export function evaluateShopeeOrderRisk(
     reasons.push(`🔴 ${communityExact.length} Shop cộng đồng đã báo cáo: ${cats}`);
   } else if (communityExact.length === 1) {
     const c = communityExact[0];
-    riskScore += c.category === 'trao_hang' || c.category === 'hoan_hang_rac' ? 75 : 65;
-    reasons.push(`🔴 Cộng đồng Seller cảnh báo (${c.categoryLabel})`);
+    if (c.trusted) {
+      riskScore += c.category === 'trao_hang' || c.category === 'hoan_hang_rac' ? 75 : 65;
+      reasons.push(`🔴 Cộng đồng Seller cảnh báo (${c.categoryLabel})`);
+    } else {
+      riskScore += 40;
+      reasons.push(`🟡 1 Shop cộng đồng ghi nhận cảnh báo (${c.categoryLabel}) — nên xác nhận đơn trước khi gửi`);
+    }
   }
 
   if (communityFuzzy.length > 0) {
-    riskScore += 60;
+    const hasTrustedFuzzy = communityFuzzy.some((m) => m.trusted) || communityFuzzy.length >= 2;
+    riskScore += hasTrustedFuzzy ? 60 : 35;
     const tailStr = parsedPhone.tail2 ? `******${parsedPhone.tail2}` : 'ẩn';
     reasons.push(
       `🟠 Khớp họ tên người nhận + 2 số cuối SĐT ẩn Shopee (${tailStr}) với ${communityFuzzy.length} hồ sơ rủi ro`
@@ -547,12 +594,15 @@ export async function buildBanhangShopeeExtensionZip(
 
   const manifest = {
     manifest_version: 3,
-    name: 'CashKit Shopee Shield — Cảnh Báo Bom & Tráo Hàng',
-    version: '1.0.0',
+    name: 'CashKit Shopee Shield — Cảnh Báo Bom & Tráo Hàng Tự Động (Free)',
+    version: '1.1.0',
     description:
-      'Tự động quét đơn hàng trên banhang.shopee.vn và cảnh báo khách bom hàng, tráo hàng theo thời gian thực.',
-    permissions: ['storage'],
+      'Tự động quét đơn mới trên banhang.shopee.vn, đọc giọng nói cảnh báo tiếng Việt & bật thông báo máy tính khi có đơn bom/tráo hàng.',
+    permissions: ['storage', 'notifications'],
     host_permissions: ['https://banhang.shopee.vn/*', `${cleanOrigin}/*`],
+    background: {
+      service_worker: 'background.js',
+    },
     action: {
       default_popup: 'popup.html',
       default_title: 'CashKit Shopee Shield',
@@ -566,13 +616,70 @@ export async function buildBanhangShopeeExtensionZip(
     ],
   };
 
+  const backgroundJs = `// CashKit Shopee Shield — Native OS Desktop Alert Service Worker
+chrome.runtime.onMessage.addListener((msg) => {
+  if (!msg || msg.type !== 'CK_HIGH_RISK_ORDER') return;
+  const title = msg.riskLevel === 'high'
+    ? '🚨 CẢNH BÁO ĐỎ BOM/TRÁO SHOPEE (' + msg.riskScore + '/100)'
+    : '⚠️ CẦN XÁC NHẬN ĐƠN COD (' + msg.riskScore + '/100)';
+  const body = (msg.orderSn ? 'Mã đơn: ' + msg.orderSn + ' — ' : '') + (msg.reason || 'Kiểm tra ngay trước khi đóng gói!');
+  chrome.notifications.create('ck-order-' + (msg.orderSn || Date.now()), {
+    type: 'basic',
+    iconUrl: 'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTYiIGZpbGw9IiNkYzI2MjYiLz48dGV4dCB4PSIzMiIgeT0iNDQiIGZvbnQtc2l6ZT0iMzQiIHRleHQtYW5jaG9yPSJtaWRkbGUiIGZpbGw9IiNmZmYiPiE8L3RleHQ+PC9zdmc+',
+    title,
+    message: body,
+    priority: 2,
+  });
+});
+`;
+
   const contentJs = `// CashKit Shopee Shield — Read-Only Order Risk Scanner for banhang.shopee.vn
 (function () {
   const API_ORIGIN = ${JSON.stringify(cleanOrigin)};
   const SHIELD_TOKEN = ${JSON.stringify(shieldToken)};
   const SHOP_NAME = ${JSON.stringify(shopName || 'Shopee Seller')};
   const scannedCards = new WeakSet();
+  const alertedOrders = new Set();
   let scanTimer = null;
+
+  function speakVietnameseAlert(orderSn, riskScore, riskLevel) {
+    try {
+      if (!('speechSynthesis' in window)) return;
+      const msg =
+        riskLevel === 'high'
+          ? 'Cảnh báo CashKit! Đơn hàng mới ' + (orderSn ? orderSn.slice(-6) : '') + ' có nguy cơ bom hoặc tráo hàng ' + riskScore + ' điểm. Vui lòng quay video đóng gói!'
+          : 'Lưu ý CashKit! Đơn hàng mới ' + (orderSn ? orderSn.slice(-6) : '') + ' cần nhắn xác nhận C O D trước khi gửi.';
+      const utter = new SpeechSynthesisUtterance(msg);
+      utter.lang = 'vi-VN';
+      utter.rate = 1.05;
+      window.speechSynthesis.speak(utter);
+    } catch {
+      // ignore autoplay block
+    }
+  }
+
+  function triggerAutoDesktopAlert(res, rawOrder) {
+    if (res.riskLevel !== 'high' && res.riskLevel !== 'medium') return;
+    const key = rawOrder.orderSn || rawOrder.buyerUsername || String(Date.now());
+    if (alertedOrders.has(key)) return;
+    alertedOrders.add(key);
+    try {
+      if (chrome && chrome.runtime && chrome.runtime.sendMessage) {
+        chrome.runtime.sendMessage({
+          type: 'CK_HIGH_RISK_ORDER',
+          orderSn: rawOrder.orderSn,
+          riskScore: res.riskScore,
+          riskLevel: res.riskLevel,
+          reason: (res.reasons && res.reasons[0]) || '',
+        });
+      }
+    } catch {
+      // ignore
+    }
+    if (res.riskLevel === 'high') {
+      speakVietnameseAlert(rawOrder.orderSn, res.riskScore, res.riskLevel);
+    }
+  }
 
   function parseOrderFromCard(card) {
     const text = (card.innerText || '').trim();
@@ -709,7 +816,10 @@ export async function buildBanhangShopeeExtensionZip(
       const data = await resp.json();
       const results = Array.isArray(data.results) ? data.results : [];
       results.forEach((res, idx) => {
-        if (batch[idx]) renderBadge(batch[idx].card, res, batch[idx].order);
+        if (batch[idx]) {
+          renderBadge(batch[idx].card, res, batch[idx].order);
+          triggerAutoDesktopAlert(res, batch[idx].order);
+        }
       });
     } catch {
       // silent retry on next mutation
@@ -722,13 +832,14 @@ export async function buildBanhangShopeeExtensionZip(
   }
 
   const badge = document.createElement('div');
-  badge.textContent = '🛡️ CashKit Shield đang bảo vệ ' + SHOP_NAME;
+  badge.textContent = '🛡️ CashKit Auto-Shield ON · ' + SHOP_NAME;
   badge.style.cssText =
     'position:fixed;bottom:14px;right:14px;z-index:99999;background:#020617;color:#34d399;border:1px solid #10b981;padding:7px 12px;border-radius:999px;font-size:11px;font-weight:700;box-shadow:0 8px 24px rgba(0,0,0,.35);font-family:system-ui,sans-serif;';
   document.body.appendChild(badge);
 
   const obs = new MutationObserver(scheduleScan);
   obs.observe(document.body, { childList: true, subtree: true });
+  setInterval(scanVisibleOrders, 15000);
   scheduleScan();
 })();
 `;
@@ -795,6 +906,7 @@ LUU Y BAO MAT: Extension chi doc thong tin don hien thi tren man hinh va KHONG B
 `;
 
   zip.file('manifest.json', JSON.stringify(manifest, null, 2));
+  zip.file('background.js', backgroundJs);
   zip.file('content.js', contentJs);
   zip.file('popup.html', popupHtml);
   zip.file('popup.js', popupJs);

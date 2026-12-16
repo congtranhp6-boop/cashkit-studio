@@ -22,8 +22,10 @@ import {
   normalizeViSlug,
   parseShopeePhone,
   parseShopeeTextDump,
+  publishShieldAlert,
   sendTelegramShieldAlert,
   sha256Hex,
+  subscribeShieldAlerts,
   TELEGRAM_CHAT_RE,
   TELEGRAM_TOKEN_RE,
   type ShieldCategory,
@@ -31,8 +33,6 @@ import {
   type ShieldScanResult,
 } from '../shieldEngine.ts';
 
-const FREE_DAILY_SCAN_LIMIT = 10;
-const FREE_BLACKLIST_LIMIT = 10;
 const ALLOWED_CATEGORIES: ShieldCategory[] = ['bom_hang', 'trao_hang', 'hoan_hang_rac', 'boom_ao'];
 
 interface ShieldSettingsRow {
@@ -215,7 +215,7 @@ export function createShieldRouter(db: DatabaseSync): Router {
 
   const scanLimiter = createRateLimiter({
     windowMs: 5 * 60 * 1000,
-    max: 30,
+    max: 40,
     keyPrefix: 'shield_scan',
     keyFn: (req) => {
       const uid = (req as AuthedRequest).user?.id;
@@ -226,7 +226,7 @@ export function createShieldRouter(db: DatabaseSync): Router {
 
   const batchLimiter = createRateLimiter({
     windowMs: 60 * 1000,
-    max: 30,
+    max: 45,
     keyPrefix: 'shield_batch',
     keyFn: (req) => {
       const uid = (req as AuthedRequest).user?.id;
@@ -237,7 +237,7 @@ export function createShieldRouter(db: DatabaseSync): Router {
 
   const blacklistLimiter = createRateLimiter({
     windowMs: 10 * 60 * 1000,
-    max: 15,
+    max: 20,
     keyPrefix: 'shield_bl',
     keyFn: (req) => {
       const uid = (req as AuthedRequest).user?.id;
@@ -328,7 +328,15 @@ export function createShieldRouter(db: DatabaseSync): Router {
         now
       );
 
-    return { alertId: Number(ins.lastInsertRowid), notifiedTelegram };
+    const alertId = Number(ins.lastInsertRowid);
+    const savedRow = db
+      .prepare('SELECT * FROM shield_scan_alerts WHERE id = ?')
+      .get(alertId) as unknown as ShieldAlertDbRow | undefined;
+    if (savedRow) {
+      publishShieldAlert(user.id, formatAlertRow(savedRow));
+    }
+
+    return { alertId, notifiedTelegram };
   }
 
   // CORS Preflight handlers for browser Extension
@@ -435,8 +443,9 @@ export function createShieldRouter(db: DatabaseSync): Router {
         communityTrustedCount,
         highRiskAlertsCount,
         usedScansToday,
-        dailyScanLimit: user.isPaid ? null : FREE_DAILY_SCAN_LIMIT,
-        blacklistLimit: user.isPaid ? null : FREE_BLACKLIST_LIMIT,
+        dailyScanLimit: null,
+        blacklistLimit: null,
+        isFreeFeature: true,
       },
     });
   });
@@ -569,7 +578,37 @@ export function createShieldRouter(db: DatabaseSync): Router {
     res.json({ ok: true });
   });
 
-  // Live Radar polling endpoint for CashKit Web/PWA app
+  // Real-time Server-Sent Events (SSE) push stream (<50ms instant order alerts across entire CashKit App)
+  router.get('/shield/alerts/stream', requireAuth, (req: AuthedRequest, res) => {
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    res.write(`event: connected\ndata: ${JSON.stringify({ ok: true, userId: req.user!.id })}\n\n`);
+
+    const unsubscribe = subscribeShieldAlerts(req.user!.id, (alert) => {
+      if (!res.writableEnded) {
+        res.write(`event: shield_alert\ndata: ${JSON.stringify(alert)}\n\n`);
+      }
+    });
+
+    const heartbeat = setInterval(() => {
+      if (!res.writableEnded) {
+        res.write(': heartbeat\n\n');
+      }
+    }, 25_000);
+    heartbeat.unref();
+
+    req.on('close', () => {
+      clearInterval(heartbeat);
+      unsubscribe();
+      if (!res.writableEnded) res.end();
+    });
+  });
+
+  // Live Radar polling fallback endpoint for CashKit Web/PWA app
   router.get('/shield/alerts/poll', requireAuth, (req: AuthedRequest, res) => {
     const sinceId = Math.max(0, Math.floor(Number(req.query.sinceId) || 0));
     const rows = db
@@ -635,21 +674,6 @@ export function createShieldRouter(db: DatabaseSync): Router {
           'SELECT id FROM shield_blacklist WHERE reporter_user_id = ? AND target_fingerprint = ?'
         )
         .get(user.id, targetFingerprint) as { id: number } | undefined;
-
-      if (!existingSame && !user.isPaid) {
-        const count = (
-          db
-            .prepare('SELECT COUNT(*) as c FROM shield_blacklist WHERE reporter_user_id = ?')
-            .get(user.id) as { c: number }
-        ).c;
-        if (count >= FREE_BLACKLIST_LIMIT) {
-          res.status(402).json({
-            code: 'PLAN_LIMIT_REACHED',
-            error: `Gói Miễn Phí lưu tối đa ${FREE_BLACKLIST_LIMIT} hồ sơ Danh Sách Đen. Nâng cấp Pro/Lifetime để lưu không giới hạn & kích hoạt Extension cảnh báo tự động!`,
-          });
-          return;
-        }
-      }
 
       const severity = category === 'trao_hang' || category === 'hoan_hang_rac' ? 'critical' : 'high';
       const trustedVote = user.isPaid || user.email_verified ? 1 : 0;
@@ -771,14 +795,6 @@ export function createShieldRouter(db: DatabaseSync): Router {
         return;
       }
 
-      if (!user.isPaid && usedToday + inputs.length > FREE_DAILY_SCAN_LIMIT) {
-        res.status(402).json({
-          code: 'PLAN_LIMIT_REACHED',
-          error: `Gói Miễn Phí hỗ trợ tối đa ${FREE_DAILY_SCAN_LIMIT} lượt quét đơn/ngày. Nâng cấp Pro/Lifetime để quét không giới hạn & tự động cảnh báo ngay trên banhang.shopee.vn!`,
-        });
-        return;
-      }
-
       const source = req.shieldAuthMode === 'token' ? 'extension_popup' : 'manual';
       const results: ShieldScanResult[] = [];
       for (const item of inputs.slice(0, 25)) {
@@ -797,12 +813,12 @@ export function createShieldRouter(db: DatabaseSync): Router {
       res.json({
         results,
         usedScansToday: usedToday + results.length,
-        dailyScanLimit: user.isPaid ? null : FREE_DAILY_SCAN_LIMIT,
+        dailyScanLimit: null,
       });
     }
   );
 
-  // ---- Chrome Extension Automatic Batch Scanner for banhang.shopee.vn (Pro/Lifetime) ----
+  // ---- Chrome Extension Automatic Batch Scanner for banhang.shopee.vn (100% Free) ----
   router.post(
     '/shield/scan-batch',
     extensionCors,
@@ -810,15 +826,6 @@ export function createShieldRouter(db: DatabaseSync): Router {
     batchLimiter,
     async (req: ShieldAuthedRequest, res) => {
       const user = req.user!;
-      if (!user.isPaid) {
-        res.status(402).json({
-          code: 'PLAN_LIMIT_REACHED',
-          error:
-            'Tính năng Extension tự động quét đơn trực tiếp trên banhang.shopee.vn dành cho gói Pro / Lifetime!',
-        });
-        return;
-      }
-
       const body = req.body as { orders?: unknown; source?: unknown };
       const rawOrders = Array.isArray(body.orders) ? body.orders.slice(0, 25) : [];
       if (rawOrders.length === 0) {
@@ -860,7 +867,7 @@ export function createShieldRouter(db: DatabaseSync): Router {
     }
   );
 
-  // ---- Shopee Seller Center Mobile App Auto-Listener (Android MacroDroid / iOS Shortcut — Pro/Lifetime) ----
+  // ---- Shopee Seller Center Mobile App Auto-Listener (Android MacroDroid / iOS Shortcut — 100% Free) ----
   router.post(
     '/shield/ingest/mobile',
     extensionCors,
@@ -868,15 +875,6 @@ export function createShieldRouter(db: DatabaseSync): Router {
     batchLimiter,
     async (req: ShieldAuthedRequest, res) => {
       const user = req.user!;
-      if (!user.isPaid) {
-        res.status(402).json({
-          code: 'PLAN_LIMIT_REACHED',
-          error:
-            'Tính năng tự động bắt thông báo từ App Shopee Seller Center (Android/iOS) dành cho gói Pro / Lifetime!',
-        });
-        return;
-      }
-
       const body = req.body as Record<string, unknown>;
       const title = asString(body.title, 200);
       const text = asString(body.text ?? body.body ?? body.message, 2000);
@@ -990,17 +988,9 @@ export function createShieldRouter(db: DatabaseSync): Router {
     res.json({ ok: true, orderSn, riskScore: evaluated.riskScore, riskLevel: evaluated.riskLevel });
   });
 
-  // ---- Downloadable Pre-Configured Chrome Extension (.ZIP) for banhang.shopee.vn ----
+  // ---- Downloadable Pre-Configured Chrome Extension (.ZIP) for banhang.shopee.vn (100% Free) ----
   router.get('/shield/integrations/chrome-extension.zip', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.user!;
-    if (!user.isPaid) {
-      res.status(402).json({
-        code: 'PLAN_LIMIT_REACHED',
-        error:
-          'Tải Extension tự động cảnh báo trực tiếp trên banhang.shopee.vn dành cho gói Pro / Lifetime!',
-      });
-      return;
-    }
     const masterKey = getJwtSecret(db);
     const settings = ensureShieldSettings(db, user, masterKey);
     const rawToken = decryptSecret(settings.shield_token_enc, masterKey);
@@ -1018,17 +1008,9 @@ export function createShieldRouter(db: DatabaseSync): Router {
     res.send(zipBuf);
   });
 
-  // ---- Downloadable Pre-Configured Android MacroDroid Auto-Listener for Shopee Seller Center App ----
+  // ---- Downloadable Pre-Configured Android MacroDroid Auto-Listener for Shopee Seller Center App (100% Free) ----
   router.get('/shield/integrations/macrodroid.macro', requireAuth, (req: AuthedRequest, res) => {
     const user = req.user!;
-    if (!user.isPaid) {
-      res.status(402).json({
-        code: 'PLAN_LIMIT_REACHED',
-        error:
-          'Tải file kết nối tự động App Shopee Seller Center (Android MacroDroid) dành cho gói Pro / Lifetime!',
-      });
-      return;
-    }
     const masterKey = getJwtSecret(db);
     const settings = ensureShieldSettings(db, user, masterKey);
     const rawToken = decryptSecret(settings.shield_token_enc, masterKey);
@@ -1043,4 +1025,67 @@ export function createShieldRouter(db: DatabaseSync): Router {
   });
 
   return router;
+}
+
+export async function recordAutoOrderShieldCheck(
+  db: DatabaseSync,
+  user: SafeUser,
+  source: string,
+  sourceLabel: string,
+  input: ShieldScanInput
+): Promise<ShieldScanResult> {
+  const masterKey = getJwtSecret(db);
+  const settings = ensureShieldSettings(db, user, masterKey);
+  const result = evaluateShopeeOrderRisk(db, user.id, masterKey, input);
+  const now = Date.now();
+
+  let notifiedTelegram = false;
+  if (
+    settings.auto_alert_telegram === 1 &&
+    result.riskScore >= settings.alert_threshold &&
+    settings.telegram_bot_token_enc &&
+    settings.telegram_chat_id
+  ) {
+    const botToken = decryptSecret(settings.telegram_bot_token_enc, masterKey);
+    if (botToken) {
+      const tg = await sendTelegramShieldAlert(botToken, settings.telegram_chat_id, {
+        shopName: settings.shop_name || user.name,
+        sourceLabel,
+        result,
+      });
+      notifiedTelegram = tg.sent;
+    }
+  }
+
+  const ins = db
+    .prepare(
+      `INSERT INTO shield_scan_alerts
+       (user_id, source, order_sn, buyer_username, recipient_name, phone_masked, address_snippet, cod_amount_vnd, risk_score, risk_level, reasons_json, actions_json, matched_reports, notified_telegram, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      user.id,
+      source,
+      result.orderSn,
+      result.buyerUsername,
+      result.recipientName,
+      result.phoneMasked,
+      result.addressSnippet,
+      result.codAmountVnd,
+      result.riskScore,
+      result.riskLevel,
+      JSON.stringify(result.reasons),
+      JSON.stringify(result.actions),
+      result.matchedReports,
+      notifiedTelegram ? 1 : 0,
+      now
+    );
+
+  const savedRow = db
+    .prepare('SELECT * FROM shield_scan_alerts WHERE id = ?')
+    .get(Number(ins.lastInsertRowid)) as unknown as ShieldAlertDbRow | undefined;
+  if (savedRow) {
+    publishShieldAlert(user.id, formatAlertRow(savedRow));
+  }
+  return result;
 }

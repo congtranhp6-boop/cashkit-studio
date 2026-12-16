@@ -189,8 +189,8 @@ export function LandingPage() {
               {
                 icon: ShieldCheck,
                 color: 'text-rose-400 bg-rose-500/15',
-                title: '1. Lá Chắn Chống Bom Hàng & Tráo Hàng Shopee (Web + App)',
-                desc: 'Tự động cảnh báo khách bom COD & tráo hàng ngay cả khi Shopee ẩn SĐT (******78). Tích hợp 1-click Extension cho banhang.shopee.vn, bắt thông báo App Shopee Seller Center, báo động Telegram và Trạm Quay Video Đóng Gói đóng dấu giờ thực.',
+                title: '1. Lá Chắn Chống Bom & Tráo Hàng Shopee (Miễn Phí 100% · Auto 24/7)',
+                desc: 'Mở MIỄN PHÍ toàn bộ cho mọi chủ shop! Tự động cảnh báo & đọc giọng nói tiếng Việt ngay khi có đơn mới trên banhang.shopee.vn, App Shopee Seller Center và Telegram — bắt chuẩn cả khi Shopee ẩn SĐT (******78). Kèm Trạm Quay Video Đóng Gói đóng dấu giờ thực.',
                 bullets: ['Extension Chrome/Cốc Cốc gắn cảnh báo trực tiếp lên banhang.shopee.vn', 'Liên kết App Shopee Seller Center (Android MacroDroid & iPhone Shortcut)', 'Trạm quay video bằng chứng đóng gói có giờ thực + in tem niêm phong'],
               },
               {

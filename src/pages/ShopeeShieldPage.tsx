@@ -141,10 +141,11 @@ function playWarningSiren(highRisk = true) {
 
 const SOURCE_LABELS: Record<string, string> = {
   manual: 'Quét thủ công',
-  banhang_extension: 'Extension banhang.shopee.vn',
+  banhang_extension: 'Extension banhang.shopee.vn (Auto)',
   extension_popup: 'Extension Popup',
-  mobile_app: 'App Shopee Seller Center',
-  shopee_open_api: 'Shopee Open API Webhook',
+  mobile_app: 'App Shopee Seller Center (Auto)',
+  shopee_open_api: 'Shopee Open API Webhook (Auto)',
+  bio_store_order: 'Đơn mới Bio-Store (Auto)',
 };
 
 const SAMPLE_SHOPEE_DUMP = `Mã đơn hàng: 261216BOM9988A
@@ -174,8 +175,13 @@ export function ShopeeShieldPage() {
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
 
-  // Live Radar Alarm state
-  const [radarActive, setRadarActive] = useState(false);
+  // Live Radar Alarm state (ON BY DEFAULT — synced with global SSE watcher in DashboardLayout)
+  const [radarActive, setRadarActive] = useState(
+    () => localStorage.getItem('ck_auto_shield') !== 'off'
+  );
+  const [voiceOn, setVoiceOn] = useState(
+    () => localStorage.getItem('ck_voice_shield') !== 'off'
+  );
   const latestAlertIdRef = useRef<number>(0);
   const [livePopupAlert, setLivePopupAlert] = useState<ShieldAlertItem | null>(null);
 
@@ -255,44 +261,40 @@ export function ShopeeShieldPage() {
     loadDashboard();
   }, []);
 
-  // Live Radar Polling when enabled
+  // Sync real-time incoming SSE alerts pushed from DashboardLayout (<50ms)
   useEffect(() => {
-    if (!radarActive) return;
-    const timer = setInterval(async () => {
-      try {
-        const res = await apiFetch<{ alerts: ShieldAlertItem[]; latestAlertId: number }>(
-          `/api/shield/alerts/poll?sinceId=${latestAlertIdRef.current}`
-        );
-        if (res.alerts.length > 0) {
-          latestAlertIdRef.current = res.latestAlertId;
-          setDash((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  alerts: [...res.alerts.reverse(), ...prev.alerts].slice(0, 40),
-                }
-              : prev
-          );
-          const risky = res.alerts.find((a) => a.risk_score >= alertThreshold);
-          if (risky) {
-            setLivePopupAlert(risky);
-            playWarningSiren(risky.risk_level === 'high');
-            if ('Notification' in window && Notification.permission === 'granted') {
-              new Notification(
-                `🚨 CashKit Shield: Đơn ${risky.order_sn || risky.buyer_username} rủi ro ${risky.risk_score}/100!`,
-                {
-                  body: risky.reasons[0] || 'Phát hiện dấu hiệu bom hàng / tráo hàng Shopee!',
-                }
-              );
+    const onLiveAlert = (ev: Event) => {
+      const alert = (ev as CustomEvent<ShieldAlertItem>).detail;
+      if (!alert || !alert.id) return;
+      latestAlertIdRef.current = Math.max(latestAlertIdRef.current, alert.id);
+      setDash((prev) =>
+        prev
+          ? {
+              ...prev,
+              alerts: [alert, ...prev.alerts.filter((a) => a.id !== alert.id)].slice(0, 40),
+              stats: {
+                ...prev.stats,
+                usedScansToday: prev.stats.usedScansToday + 1,
+                highRiskAlertsCount:
+                  prev.stats.highRiskAlertsCount + (alert.risk_level === 'high' ? 1 : 0),
+              },
             }
-          }
-        }
-      } catch {
-        // silent poll retry
+          : prev
+      );
+      if (alert.risk_score >= alertThreshold) {
+        setLivePopupAlert(alert);
       }
-    }, 8000);
-    return () => clearInterval(timer);
-  }, [radarActive, alertThreshold]);
+    };
+    const onToggleSync = (ev: Event) => {
+      setRadarActive(Boolean((ev as CustomEvent<boolean>).detail));
+    };
+    window.addEventListener('ck-shield-alert', onLiveAlert);
+    window.addEventListener('ck-auto-shield-toggle', onToggleSync);
+    return () => {
+      window.removeEventListener('ck-shield-alert', onLiveAlert);
+      window.removeEventListener('ck-auto-shield-toggle', onToggleSync);
+    };
+  }, [alertThreshold]);
 
   // Recording timer
   useEffect(() => {
@@ -310,17 +312,25 @@ export function ShopeeShieldPage() {
   }, []);
 
   const toggleLiveRadar = async () => {
-    if (!radarActive) {
+    const next = !radarActive;
+    setRadarActive(next);
+    localStorage.setItem('ck_auto_shield', next ? 'on' : 'off');
+    window.dispatchEvent(new CustomEvent('ck-auto-shield-toggle', { detail: next }));
+    if (next) {
       if ('Notification' in window && Notification.permission === 'default') {
         await Notification.requestPermission().catch(() => {});
       }
       playWarningSiren(false);
-      setRadarActive(true);
-      setMsg('🔔 Đã bật Radar Báo Động Sống! Giữ tab này mở trên máy đóng hàng hoặc cài App PWA để tự động hú còi khi có đơn bom/tráo.');
+      setMsg('🔔 Auto Cảnh Báo Đơn Hàng đang BẬT (Miễn phí 100%)! Mọi đơn mới từ banhang.shopee.vn, App Shopee Seller Center & Bio-Store sẽ tự động hú còi + đọc giọng nói tức thì.');
     } else {
-      setRadarActive(false);
-      setMsg('Đã tạm tắt còi Radar trình duyệt (Cảnh báo Telegram vẫn chạy ngầm 24/7 nếu bạn đã cấu hình).');
+      setMsg('Đã tạm tắt còi Radar trên trình duyệt (Telegram vẫn báo 24/7 nếu bạn đã cấu hình).');
     }
+  };
+
+  const toggleVoice = () => {
+    const next = !voiceOn;
+    setVoiceOn(next);
+    localStorage.setItem('ck_voice_shield', next ? 'on' : 'off');
   };
 
   const handleCopy = async (key: string, text: string) => {
@@ -610,31 +620,44 @@ export function ShopeeShieldPage() {
       {/* Header + Live Radar Switch */}
       <div className="flex flex-col justify-between gap-4 rounded-3xl border border-rose-500/25 bg-gradient-to-r from-slate-900 via-slate-900 to-rose-950/35 p-6 lg:flex-row lg:items-center">
         <div>
-          <div className="inline-flex items-center gap-1.5 rounded-full bg-rose-500/15 px-3 py-1 text-[11px] font-extrabold uppercase tracking-wider text-rose-300">
-            <ShieldAlert className="h-3.5 w-3.5" /> Lá Chắn Chống Bom Hàng & Tráo Hàng Shopee
+          <div className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/15 px-3 py-1 text-[11px] font-extrabold uppercase tracking-wider text-emerald-300">
+            <ShieldAlert className="h-3.5 w-3.5" /> MIỄN PHÍ 100% · Tự Động Cảnh Báo Khi Có Đơn Mới
           </div>
           <h1 className="mt-2 text-2xl font-black text-white sm:text-3xl">
-            Radar Cảnh Báo Đơn Rủi Ro & Quay Bằng Chứng Đóng Gói
+            Radar Cảnh Báo Bom &amp; Tráo Hàng Shopee Tự Động 24/7
           </h1>
           <p className="mt-1 text-sm text-slate-400">
-            Nhận diện khách bom COD & tráo hàng ngay cả khi Shopee ẩn SĐT (<code className="text-amber-300">******78</code>). Kết nối trực tiếp{' '}
+            Dùng miễn phí không giới hạn! Nhận diện khách bom COD &amp; tráo hàng ngay cả khi Shopee ẩn SĐT (<code className="text-amber-300">******78</code>). Tự động hú còi + đọc tiếng Việt khi có đơn từ{' '}
             <strong className="text-slate-200">banhang.shopee.vn</strong> &amp;{' '}
             <strong className="text-slate-200">App Shopee Seller Center</strong>.
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={toggleLiveRadar}
-          className={`inline-flex shrink-0 items-center justify-center gap-2 rounded-2xl px-5 py-3 text-xs font-extrabold transition ${
-            radarActive
-              ? 'bg-emerald-500 text-slate-950 shadow-lg shadow-emerald-500/25'
-              : 'border border-rose-500/40 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25'
-          }`}
-        >
-          {radarActive ? <BellRing className="h-4 w-4 animate-bounce" /> : <Bell className="h-4 w-4" />}
-          {radarActive ? 'RADAR ĐANG BẬT (Tự Động Hú Còi)' : 'Bật Radar Báo Động Sống'}
-        </button>
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            onClick={toggleLiveRadar}
+            className={`inline-flex shrink-0 items-center justify-center gap-2 rounded-2xl px-4 py-3 text-xs font-extrabold transition ${
+              radarActive
+                ? 'bg-emerald-500 text-slate-950 shadow-lg shadow-emerald-500/25'
+                : 'border border-rose-500/40 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25'
+            }`}
+          >
+            {radarActive ? <BellRing className="h-4 w-4 animate-bounce" /> : <Bell className="h-4 w-4" />}
+            {radarActive ? 'AUTO BÁO ĐỘNG: ĐANG BẬT' : 'Bật Auto Báo Động'}
+          </button>
+          <button
+            type="button"
+            onClick={toggleVoice}
+            className={`rounded-2xl border px-3.5 py-3 text-xs font-bold ${
+              voiceOn
+                ? 'border-amber-400/40 bg-amber-400/15 text-amber-300'
+                : 'border-slate-700 bg-slate-900 text-slate-400'
+            }`}
+          >
+            {voiceOn ? '🔊 Đọc Giọng Nói: BẬT' : '🔇 Giọng Nói: TẮT'}
+          </button>
+        </div>
       </div>
 
       {/* Real-time Incoming Red Alert Popup */}
@@ -1354,8 +1377,8 @@ export function ShopeeShieldPage() {
                     <p className="text-xs text-emerald-300">Extension Chrome / Edge / Cốc Cốc (Tự động 100%)</p>
                   </div>
                 </div>
-                <span className="inline-flex items-center gap-1 rounded-full bg-amber-400/20 px-2.5 py-1 text-[10px] font-black text-amber-300">
-                  <Crown className="h-3 w-3" /> PRO
+                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/20 px-2.5 py-1 text-[10px] font-black text-emerald-300">
+                  MIỄN PHÍ 100% · AUTO
                 </span>
               </div>
 
@@ -1398,8 +1421,8 @@ export function ShopeeShieldPage() {
                     <p className="text-xs text-amber-300">Tự động bắt thông báo đơn mới trên Android &amp; iPhone</p>
                   </div>
                 </div>
-                <span className="inline-flex items-center gap-1 rounded-full bg-amber-400/20 px-2.5 py-1 text-[10px] font-black text-amber-300">
-                  <Crown className="h-3 w-3" /> PRO
+                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/20 px-2.5 py-1 text-[10px] font-black text-emerald-300">
+                  MIỄN PHÍ 100% · AUTO
                 </span>
               </div>
 

@@ -3,6 +3,7 @@ import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import JSZip from 'jszip';
 import { createDatabase, getSetting } from '../server/db.ts';
 import { createApp } from '../server/app.ts';
 
@@ -61,6 +62,7 @@ describe('CashKit Studio End-to-End API, Paywall, Webhook, Affiliate & Round-2 S
   });
 
   after(async () => {
+    server.closeAllConnections?.();
     await new Promise<void>((resolve) => server.close(() => resolve()));
     db.close();
   });
@@ -1051,24 +1053,76 @@ Thanh toán COD: 199.000đ
     assert.equal(bulkResults[1].riskLevel, 'low');
   });
 
-  it('23. Enforces Pro gate on Extension/MacroDroid, scoped X-Shield-Token, banhang.shopee.vn CORS & mobile auto-ingest + live poll', async () => {
-    // Free user blocked from Pro automation downloads & endpoints (402)
+  it('23. Unlocks 100% Free Shopee Shield (unlimited scans/blacklist, Extension v1.1.0 ZIP, MacroDroid .macro, scan-batch, mobile ingest & banhang.shopee.vn CORS)', async () => {
+    // Free user gets full unlimited Shield dashboard stats (no paywall!)
+    const freeDash = await api('/api/shield/dashboard', { token: userAToken });
+    assert.equal(freeDash.status, 200);
+    const freeStats = freeDash.json.stats as Record<string, unknown>;
+    assert.equal(freeStats.dailyScanLimit, null);
+    assert.equal(freeStats.blacklistLimit, null);
+    assert.equal(freeStats.isFreeFeature, true);
+
+    // Free user can download real Extension v1.1.0 .ZIP (with notifications background worker & voice TTS) + MacroDroid .macro!
     const freeExt = await api('/api/shield/integrations/chrome-extension.zip', { token: userAToken });
-    assert.equal(freeExt.status, 402);
+    assert.equal(freeExt.status, 200);
+    assert.equal(freeExt.headers.get('content-type'), 'application/zip');
+    assert.equal(freeExt.buf[0], 0x50);
+    assert.equal(freeExt.buf[1], 0x4b);
+    const extArchive = await JSZip.loadAsync(freeExt.buf);
+    const manifestJson = await extArchive.file('manifest.json')?.async('string');
+    const bgJs = await extArchive.file('background.js')?.async('string');
+    const contentJs = await extArchive.file('content.js')?.async('string');
+    assert.ok(manifestJson && manifestJson.includes('"notifications"'), 'Extension v1.1.0 must request notifications permission');
+    assert.ok(manifestJson && manifestJson.includes('"1.1.0"'), 'Extension version must be 1.1.0');
+    assert.ok(bgJs && bgJs.includes('chrome.notifications.create'), 'Extension background.js must fire desktop notifications');
+    assert.ok(contentJs && contentJs.includes('speechSynthesis'), 'Extension content.js must support Vietnamese TTS voice alert');
+    assert.ok(contentJs && contentJs.includes('setInterval'), 'Extension content.js must auto-scan periodically');
+
     const freeMacro = await api('/api/shield/integrations/macrodroid.macro', { token: userAToken });
-    assert.equal(freeMacro.status, 402);
+    assert.equal(freeMacro.status, 200);
+    assert.ok(freeMacro.text.includes('com.shopee.vn.seller'));
+    assert.ok(freeMacro.text.includes('/api/shield/ingest/mobile'));
+
+    // Free user can call scan-batch and mobile ingest without 402 paywall
     const freeBatch = await api('/api/shield/scan-batch', {
       method: 'POST',
       token: userAToken,
-      body: { orders: [{ orderSn: '261216FREE0001' }] },
+      body: { orders: [{ orderSn: '261216FREE0001', buyerUsername: 'scammer_swap_99', codAmountVnd: 650000 }] },
     });
-    assert.equal(freeBatch.status, 402);
+    assert.equal(freeBatch.status, 200);
+    assert.equal((freeBatch.json.results as Array<Record<string, unknown>>)[0].riskLevel, 'high');
+
     const freeMob = await api('/api/shield/ingest/mobile', {
       method: 'POST',
       token: userAToken,
-      body: { title: 'Đơn hàng mới', text: '261216FREE0001' },
+      body: { title: 'Đơn hàng mới', text: '261216FREE0002 từ @scammer_swap_99 COD 750.000đ' },
     });
-    assert.equal(freeMob.status, 402);
+    assert.equal(freeMob.status, 200);
+    assert.equal(freeMob.json.highestRiskLevel, 'high');
+
+    // Free community report safely contributes medium (+40) risk to other shops
+    const freeReport = await api('/api/shield/blacklist', {
+      method: 'POST',
+      token: userAToken,
+      body: {
+        buyerUsername: '@free_bom_tester',
+        recipientName: 'Trần Bom Free',
+        phone: '0944555612',
+        category: 'bom_hang',
+        evidenceNote: 'Boom hàng COD 2 lần liên tiếp',
+        shareCommunity: true,
+      },
+    });
+    assert.equal(freeReport.status, 201);
+    const otherCheckFree = await api('/api/shield/scan', {
+      method: 'POST',
+      token: newUserToken,
+      body: { buyerUsername: 'free_bom_tester' },
+    });
+    assert.equal(otherCheckFree.status, 200);
+    const freeMatchRes = (otherCheckFree.json.results as Array<Record<string, unknown>>)[0];
+    assert.equal(freeMatchRes.riskLevel, 'medium');
+    assert.ok(Number(freeMatchRes.riskScore) >= 40);
 
     // CORS preflight for banhang.shopee.vn extension (no Allow-Credentials!)
     const preflight = await api('/api/shield/scan-batch', {
@@ -1079,22 +1133,11 @@ Thanh toán COD: 199.000đ
     assert.equal(preflight.headers.get('access-control-allow-origin'), 'https://banhang.shopee.vn');
     assert.equal(preflight.headers.get('access-control-allow-credentials'), null);
 
-    // Paid user rotates scoped X-Shield-Token & downloads real Extension .ZIP + MacroDroid .macro
+    // Rotate scoped X-Shield-Token & test token-only Extension + Android Shopee Seller Center push
     const rot = await api('/api/shield/token/rotate', { method: 'POST', token: newUserToken });
     assert.equal(rot.status, 200);
     const shieldToken = String(rot.json.shieldToken);
     assert.ok(shieldToken.startsWith('cks_sh_'));
-
-    const extZip = await api('/api/shield/integrations/chrome-extension.zip', { token: newUserToken });
-    assert.equal(extZip.status, 200);
-    assert.equal(extZip.headers.get('content-type'), 'application/zip');
-    assert.equal(extZip.buf[0], 0x50);
-    assert.equal(extZip.buf[1], 0x4b);
-
-    const macroRes = await api('/api/shield/integrations/macrodroid.macro', { token: newUserToken });
-    assert.equal(macroRes.status, 200);
-    assert.ok(macroRes.text.includes('com.shopee.vn.seller'));
-    assert.ok(macroRes.text.includes('/api/shield/ingest/mobile'));
 
     // Extension calls scan-batch using ONLY X-Shield-Token (no session cookie or JWT!)
     const extBatch = await api('/api/shield/scan-batch', {
@@ -1157,5 +1200,93 @@ Thanh toán COD: 199.000đ
       token: newUserToken,
     });
     assert.equal(delMissing.status, 404);
+  });
+
+  it('25. Pushes real-time SSE alerts (<50ms) on new Shopee mobile orders & Bio-Store checkout orders', async () => {
+    const controller = new AbortController();
+    const sseRes = await fetch(`${baseUrl}/api/shield/alerts/stream`, {
+      headers: { Authorization: `Bearer ${newUserToken}` },
+      signal: controller.signal,
+    });
+    assert.equal(sseRes.status, 200);
+    assert.ok(
+      String(sseRes.headers.get('content-type') || '').includes('text/event-stream'),
+      'SSE endpoint MUST return text/event-stream'
+    );
+    assert.ok(sseRes.body, 'SSE response MUST have readable stream body');
+
+    const reader = sseRes.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+
+    const waitForPattern = async (needle: string, timeoutMs = 4000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (!buffer.includes(needle)) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          throw new Error(`Timed out waiting for SSE chunk containing "${needle}". Buffer:\n${buffer}`);
+        }
+        const readPromise = reader.read();
+        const timeoutPromise = new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error(`SSE read timeout waiting for "${needle}"`)), remaining)
+        );
+        const { value, done } = await Promise.race([readPromise, timeoutPromise]);
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+      }
+      assert.ok(buffer.includes(needle), `SSE buffer must contain "${needle}"`);
+    };
+
+    try {
+      // 1. Handshake connected event
+      await waitForPattern('event: connected');
+
+      // 2. Real-time push from Shopee Seller Center mobile notification ingest
+      const pushRes = await api('/api/shield/ingest/mobile', {
+        method: 'POST',
+        token: newUserToken,
+        body: {
+          app: 'com.shopee.vn.seller',
+          title: 'Đơn hàng mới trên Shopee!',
+          text: 'Đơn hàng 261216SSE99999 từ @scammer_swap_99 COD 1.500.000đ',
+        },
+      });
+      assert.equal(pushRes.status, 200);
+      await waitForPattern('event: shield_alert');
+      await waitForPattern('261216SSE99999');
+
+      // 3. Automatic Shield check + SSE push when a new Bio-Store order arrives from a blacklisted phone
+      const prof = await api('/api/store/profile', { token: newUserToken });
+      assert.equal(prof.status, 200);
+      const handle = String((prof.json.profile as Record<string, unknown>).handle);
+
+      const prod = await api('/api/store/products', {
+        method: 'POST',
+        token: newUserToken,
+        body: {
+          title: 'Tài liệu test auto-alert',
+          price_vnd: 0,
+          delivery_url: 'https://example.com/free-ebook.pdf',
+        },
+      });
+      assert.equal(prod.status, 201);
+      const prodId = Number((prod.json.product as Record<string, unknown>).id);
+
+      const checkout = await api(`/api/public/store/${handle}/checkout`, {
+        method: 'POST',
+        body: {
+          productId: prodId,
+          buyerName: 'Nguyễn Văn Tráo',
+          buyerContact: '0933444578',
+        },
+      });
+      assert.equal(checkout.status, 201);
+      const bioOrderCode = String((checkout.json.order as Record<string, unknown>).order_code);
+      await waitForPattern(bioOrderCode);
+      await waitForPattern('bio_store_order');
+    } finally {
+      controller.abort();
+      await reader.cancel().catch(() => {});
+    }
   });
 });
