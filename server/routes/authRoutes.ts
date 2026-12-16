@@ -1,4 +1,5 @@
-import { Router } from 'express';
+import crypto from 'node:crypto';
+import { Router, type Request, type Response } from 'express';
 import type { DatabaseSync } from 'node:sqlite';
 import {
   hashPassword,
@@ -11,6 +12,8 @@ import {
   getJwtSecret,
   extractRequestToken,
   revokeToken,
+  parseCookies,
+  isPaidPlan,
   type AuthedRequest,
   type UserRow,
 } from '../auth.ts';
@@ -21,6 +24,9 @@ import {
   createRateLimiter,
   getClientIp,
   hashClientIp,
+  hashClientSubnet,
+  isDemoMode,
+  isIpLoginSprayBlocked,
   isLoginLocked,
   isReservedHandle,
   recordAccountCreatedForIp,
@@ -29,6 +35,29 @@ import {
   validatePasswordStrength,
 } from '../security.ts';
 import { generateCode } from '../vietqr.ts';
+
+const DEVICE_COOKIE = 'ck_did';
+
+function ensureDeviceIdHash(req: Request, res: Response, secret: string): string {
+  const cookies = parseCookies(req.headers.cookie);
+  let did = cookies[DEVICE_COOKIE] || '';
+  if (!/^[a-f0-9]{32}$/.test(did)) {
+    did = crypto.randomBytes(16).toString('hex');
+    const isProd = process.env.NODE_ENV === 'production';
+    const parts = [
+      `${DEVICE_COOKIE}=${did}`,
+      'Path=/',
+      'HttpOnly',
+      'SameSite=Lax',
+      'Max-Age=31536000',
+    ];
+    if (isProd && process.env.COOKIE_SECURE !== 'false') {
+      parts.push('Secure');
+    }
+    res.append('Set-Cookie', parts.join('; '));
+  }
+  return crypto.createHash('sha256').update(`${secret}:did:${did}`).digest('hex').slice(0, 32);
+}
 
 function slugifyHandle(raw: string): string {
   const clean = raw
@@ -45,16 +74,17 @@ function slugifyHandle(raw: string): string {
 export function createAuthRouter(db: DatabaseSync): Router {
   const router = Router();
 
+  // High flood cap per IP (NAT-friendly); brute-force & spray are enforced per-email (5 fails) & failed-only per-IP (20 fails)
   const loginLimiter = createRateLimiter({
     windowMs: 10 * 60 * 1000,
-    max: 12,
+    max: 40,
     keyPrefix: 'auth_login',
-    message: 'Quá nhiều lần thử đăng nhập. Vui lòng đợi 10 phút.',
+    message: 'Quá nhiều yêu cầu đăng nhập từ mạng của bạn. Vui lòng đợi ít phút.',
   });
 
   const registerLimiter = createRateLimiter({
     windowMs: 15 * 60 * 1000,
-    max: 12,
+    max: 20,
     keyPrefix: 'auth_reg',
     message: 'Quá nhiều yêu cầu đăng ký từ mạng của bạn. Vui lòng thử lại sau.',
   });
@@ -62,7 +92,7 @@ export function createAuthRouter(db: DatabaseSync): Router {
   router.get('/me', (req: AuthedRequest, res) => {
     res.json({
       user: req.user || null,
-      demoMode: process.env.DEMO_MODE !== 'false',
+      demoMode: isDemoMode(),
     });
   });
 
@@ -96,6 +126,7 @@ export function createAuthRouter(db: DatabaseSync): Router {
       return;
     }
     const cleanEmail = emailCheck.email;
+    const canonicalEmail = emailCheck.canonicalEmail;
 
     const pwCheck = validatePasswordStrength(body.password);
     if (!pwCheck.ok) {
@@ -109,7 +140,12 @@ export function createAuthRouter(db: DatabaseSync): Router {
       return;
     }
 
-    const exists = db.prepare('SELECT id FROM users WHERE email = ?').get(cleanEmail);
+    const exists = db
+      .prepare(
+        `SELECT id FROM users
+         WHERE LOWER(email) = ? OR (canonical_email != '' AND canonical_email = ?)`
+      )
+      .get(cleanEmail, canonicalEmail);
     if (exists) {
       res.status(409).json({ error: 'Email này đã được đăng ký.' });
       return;
@@ -156,29 +192,66 @@ export function createAuthRouter(db: DatabaseSync): Router {
       finalHandle = `${baseHandle}${suffix++}`;
     }
 
-    const ipHash = hashClientIp(req, getJwtSecret(db));
+    const secret = getJwtSecret(db);
+    const ipHash = hashClientIp(req, secret);
+    const subnetHash = hashClientSubnet(req, secret);
+    const deviceHash = ensureDeviceIdHash(req, res, secret);
+
     let referredByUserId: number | null = null;
     const rawRefCode = asString(body.refCode, 24).toUpperCase();
     if (rawRefCode) {
       const refRow = db
-        .prepare('SELECT id, email, registered_ip_hash FROM users WHERE UPPER(ref_code) = ?')
+        .prepare(
+          `SELECT id, email, canonical_email, role, plan, plan_expires_at, email_verified,
+                  registered_ip_hash, registered_subnet_hash, device_id_hash
+           FROM users
+           WHERE UPPER(ref_code) = ?`
+        )
         .get(rawRefCode) as
-        | { id: number; email: string; registered_ip_hash: string }
+        | {
+            id: number;
+            email: string;
+            canonical_email: string;
+            role: 'user' | 'admin';
+            plan: 'free' | 'pro' | 'lifetime';
+            plan_expires_at: number | null;
+            email_verified: number;
+            registered_ip_hash: string;
+            registered_subnet_hash: string;
+            device_id_hash: string;
+          }
         | undefined;
-      if (refRow) {
-        if (
-          (req.user && req.user.id === refRow.id) ||
-          refRow.email.toLowerCase() === cleanEmail ||
-          (refRow.registered_ip_hash && refRow.registered_ip_hash === ipHash)
-        ) {
-          res.status(400).json({
-            error:
-              'Không thể áp dụng mã giới thiệu (Affiliate) của chính bạn trên cùng thiết bị hoặc kết nối mạng.',
-          });
-          return;
-        }
-        referredByUserId = refRow.id;
+
+      if (!refRow) {
+        res.status(400).json({ error: 'Mã giới thiệu không tồn tại.' });
+        return;
       }
+
+      const isSelfReferral =
+        (req.user && req.user.id === refRow.id) ||
+        refRow.email.toLowerCase() === cleanEmail ||
+        (refRow.canonical_email && refRow.canonical_email === canonicalEmail) ||
+        (refRow.registered_ip_hash && refRow.registered_ip_hash === ipHash) ||
+        (refRow.registered_subnet_hash && refRow.registered_subnet_hash === subnetHash) ||
+        (refRow.device_id_hash && refRow.device_id_hash === deviceHash);
+
+      if (isSelfReferral) {
+        res.status(400).json({
+          error:
+            'Không thể áp dụng mã giới thiệu (Affiliate) của chính bạn trên cùng thiết bị hoặc kết nối mạng.',
+        });
+        return;
+      }
+
+      if (!isPaidPlan(refRow) && refRow.email_verified !== 1) {
+        res.status(400).json({
+          error:
+            'Mã giới thiệu chưa được kích hoạt (chỉ tài khoản Đối tác đã xác thực hoặc gói Pro/Lifetime mới có quyền giới thiệu nhận hoa hồng).',
+        });
+        return;
+      }
+
+      referredByUserId = refRow.id;
     }
 
     let userRefCode = generateCode('CK', 6);
@@ -194,17 +267,21 @@ export function createAuthRouter(db: DatabaseSync): Router {
     try {
       const result = db
         .prepare(
-          `INSERT INTO users (email, password_hash, name, handle, role, plan, ref_code, referred_by_user_id, token_version, registered_ip_hash, created_at)
-           VALUES (?, ?, ?, ?, 'user', 'free', ?, ?, 1, ?, ?)`
+          `INSERT INTO users
+           (email, canonical_email, password_hash, name, handle, role, plan, ref_code, referred_by_user_id, email_verified, token_version, registered_ip_hash, registered_subnet_hash, device_id_hash, created_at)
+           VALUES (?, ?, ?, ?, ?, 'user', 'free', ?, ?, 0, 1, ?, ?, ?, ?)`
         )
         .run(
           cleanEmail,
+          canonicalEmail,
           pwHash,
           cleanName,
           finalHandle,
           userRefCode,
           referredByUserId,
           ipHash,
+          subnetHash,
+          deviceHash,
           now
         );
 
@@ -256,9 +333,19 @@ export function createAuthRouter(db: DatabaseSync): Router {
       return;
     }
 
-    const lock = isLoginLocked(cleanEmail);
-    if (lock.locked) {
-      res.setHeader('Retry-After', String(lock.retryAfterSec));
+    const clientIp = getClientIp(req);
+    const ipSpray = isIpLoginSprayBlocked(clientIp);
+    if (ipSpray.locked) {
+      res.setHeader('Retry-After', String(ipSpray.retryAfterSec));
+      res.status(429).json({
+        error: 'Quá nhiều lần đăng nhập thất bại từ mạng của bạn. Vui lòng thử lại sau 10 phút.',
+      });
+      return;
+    }
+
+    const emailLock = isLoginLocked(cleanEmail);
+    if (emailLock.locked) {
+      res.setHeader('Retry-After', String(emailLock.retryAfterSec));
       res.status(429).json({
         error: 'Tài khoản tạm khóa 15 phút do nhập sai mật khẩu quá 5 lần.',
       });
@@ -266,22 +353,28 @@ export function createAuthRouter(db: DatabaseSync): Router {
     }
 
     if (rawPassword.length > 128) {
-      recordLoginFailure(cleanEmail);
+      recordLoginFailure(cleanEmail, clientIp);
       res.status(401).json({ error: 'Email hoặc mật khẩu không chính xác.' });
       return;
     }
 
     const row = db
-      .prepare('SELECT * FROM users WHERE email = ?')
+      .prepare('SELECT * FROM users WHERE LOWER(email) = ?')
       .get(cleanEmail) as unknown as UserRow | undefined;
 
     if (!row || !verifyPassword(rawPassword, row.password_hash)) {
-      recordLoginFailure(cleanEmail);
+      recordLoginFailure(cleanEmail, clientIp);
       res.status(401).json({ error: 'Email hoặc mật khẩu không chính xác.' });
       return;
     }
 
     clearLoginFailures(cleanEmail);
+    const secret = getJwtSecret(db);
+    const deviceHash = ensureDeviceIdHash(req, res, secret);
+    if (!row.device_id_hash) {
+      db.prepare('UPDATE users SET device_id_hash = ? WHERE id = ?').run(deviceHash, row.id);
+    }
+
     const token = signToken(db, row.id, row.token_version ?? 1);
     setSessionCookie(res, token);
     res.json({ user: toSafeUser(row) });

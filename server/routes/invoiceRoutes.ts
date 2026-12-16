@@ -2,7 +2,7 @@ import { Router } from 'express';
 import type { DatabaseSync } from 'node:sqlite';
 import { requireAuth, type AuthedRequest } from '../auth.ts';
 import { getSettingsMap } from '../db.ts';
-import { asString, createRateLimiter } from '../security.ts';
+import { asString, createRateLimiter, maskEmail, maskPhone } from '../security.ts';
 import { buildVietQrUrl, formatTransferMemoForBank, generateCode, getBankByBin } from '../vietqr.ts';
 
 export interface InvoiceItem {
@@ -67,14 +67,52 @@ function formatInvoice(row: InvoiceRow) {
   };
 }
 
+function formatPublicInvoice(row: InvoiceRow) {
+  const full = formatInvoice(row);
+  return {
+    slug: full.slug,
+    payment_code: full.payment_code,
+    invoice_number: full.invoice_number,
+    title: full.title,
+    client_name: full.client_name,
+    client_email: maskEmail(full.client_email),
+    client_phone: maskPhone(full.client_phone),
+    items: full.items,
+    discount_pct: full.discount_pct,
+    tax_pct: full.tax_pct,
+    subtotal_vnd: full.subtotal_vnd,
+    total_vnd: full.total_vnd,
+    bank_account_no: full.bank_account_no,
+    bank_account_name: full.bank_account_name,
+    notes: full.notes,
+    due_date: full.due_date,
+    status: full.status,
+    paid_source: full.paid_source,
+    paid_verified: full.paid_verified,
+    paid_at: full.paid_at,
+    created_at: full.created_at,
+    bank: full.bank,
+    transferMemo: full.transferMemo,
+    vietQrUrl: full.vietQrUrl,
+  };
+}
+
 export function createInvoiceRouter(db: DatabaseSync): Router {
   const router = Router();
 
-  const notifyLimiter = createRateLimiter({
+  const notifyIpLimiter = createRateLimiter({
     windowMs: 10 * 60 * 1000,
-    max: 12,
-    keyPrefix: 'pub_inv_ntf',
+    max: 5,
+    keyPrefix: 'pub_inv_ntf_ip',
     message: 'Bạn gửi thông báo thanh toán quá nhiều lần, vui lòng thử lại sau.',
+  });
+
+  const notifySlugLimiter = createRateLimiter({
+    windowMs: 10 * 60 * 1000,
+    max: 3,
+    keyPrefix: 'pub_inv_ntf_slug',
+    keyFn: (req) => String(req.params.slug || '').trim().toUpperCase(),
+    message: 'Hóa đơn này đã nhận quá nhiều yêu cầu thông báo, vui lòng đợi ít phút.',
   });
 
   router.get('/invoices', requireAuth, (req: AuthedRequest, res) => {
@@ -150,9 +188,17 @@ export function createInvoiceRouter(db: DatabaseSync): Router {
       paymentCode = generateCode('CKI', 7);
     }
 
-    const invoiceNumber =
-      asString(body.invoice_number, 40) ||
-      `HD-${new Date().getFullYear()}-${Math.floor(100 + Math.random() * 900)}`;
+    // Always generate globally unique invoice_number server-side (blocks mass-assignment & cross-user collisions)
+    const year = new Date().getFullYear();
+    const seqRow = db
+      .prepare('SELECT COUNT(*) as c FROM invoices WHERE user_id = ?')
+      .get(uid) as { c: number };
+    let seq = seqRow.c + 1;
+    let invoiceNumber = `HD-${year}-U${uid}-${String(seq).padStart(4, '0')}`;
+    while (db.prepare('SELECT id FROM invoices WHERE invoice_number = ?').get(invoiceNumber)) {
+      seq++;
+      invoiceNumber = `HD-${year}-U${uid}-${String(seq).padStart(4, '0')}`;
+    }
 
     const now = Date.now();
     const ins = db
@@ -261,7 +307,7 @@ export function createInvoiceRouter(db: DatabaseSync): Router {
       | undefined;
 
     res.json({
-      invoice: formatInvoice(row),
+      invoice: formatPublicInvoice(row),
       seller: seller
         ? {
             name: seller.name,
@@ -272,27 +318,40 @@ export function createInvoiceRouter(db: DatabaseSync): Router {
     });
   });
 
-  router.post('/public/invoices/:slug/notify-paid', notifyLimiter, (req, res) => {
-    const slug = (req.params.slug || '').trim();
-    const { payerNote } = req.body as { payerNote?: unknown };
-    const row = db
-      .prepare('SELECT * FROM invoices WHERE UPPER(slug) = UPPER(?)')
-      .get(slug) as unknown as InvoiceRow | undefined;
-    if (!row) {
-      res.status(404).json({ error: 'Không tìm thấy hóa đơn.' });
-      return;
+  router.post(
+    '/public/invoices/:slug/notify-paid',
+    notifyIpLimiter,
+    notifySlugLimiter,
+    (req, res) => {
+      const slug = (req.params.slug || '').trim();
+      const { payerNote } = req.body as { payerNote?: unknown };
+      const row = db
+        .prepare('SELECT * FROM invoices WHERE UPPER(slug) = UPPER(?)')
+        .get(slug) as unknown as InvoiceRow | undefined;
+      if (!row) {
+        res.status(404).json({ error: 'Không tìm thấy hóa đơn.' });
+        return;
+      }
+      if (row.status === 'paid') {
+        res.status(409).json({ error: 'Hóa đơn này đã hoàn tất thanh toán.' });
+        return;
+      }
+      if (row.status === 'notified') {
+        res.status(409).json({
+          error: 'Hóa đơn này đã ghi nhận thông báo chuyển khoản và đang chờ người bán đối soát.',
+        });
+        return;
+      }
+      db.prepare(`UPDATE invoices SET status = 'notified', payer_note = ? WHERE id = ?`).run(
+        asString(payerNote, 250) || 'Khách hàng đã xác nhận chuyển khoản',
+        row.id
+      );
+      const updated = db
+        .prepare('SELECT * FROM invoices WHERE id = ?')
+        .get(row.id) as unknown as InvoiceRow;
+      res.json({ invoice: formatPublicInvoice(updated) });
     }
-    if (row.status === 'paid') {
-      res.json({ invoice: formatInvoice(row) });
-      return;
-    }
-    db.prepare(`UPDATE invoices SET status = 'notified', payer_note = ? WHERE id = ?`).run(
-      asString(payerNote, 250) || 'Khách hàng đã xác nhận chuyển khoản',
-      row.id
-    );
-    const updated = db.prepare('SELECT * FROM invoices WHERE id = ?').get(row.id) as unknown as InvoiceRow;
-    res.json({ invoice: formatInvoice(updated) });
-  });
+  );
 
   return router;
 }

@@ -3,6 +3,10 @@ import type { NextFunction, Request, RequestHandler, Response } from 'express';
 
 const CONTROL_CHARS_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g;
 
+export function isDemoMode(): boolean {
+  return process.env.DEMO_MODE === 'true';
+}
+
 export function asString(val: unknown, maxLen = 500): string {
   if (typeof val !== 'string') return '';
   return val.replace(CONTROL_CHARS_RE, '').trim().slice(0, maxLen);
@@ -62,14 +66,55 @@ export function sanitizeJsonBodyMiddleware(
   next();
 }
 
+function normalizeIpString(raw: string): string {
+  const clean = raw.split(',')[0].trim();
+  if (clean.startsWith('::ffff:')) {
+    return clean.slice(7);
+  }
+  return clean || 'unknown';
+}
+
 export function getClientIp(req: Request): string {
-  return String(req.ip || req.socket.remoteAddress || 'unknown').trim() || 'unknown';
+  const behindCloudflareRender =
+    process.env.NODE_ENV === 'production' || process.env.RENDER === 'true';
+  if (behindCloudflareRender) {
+    const cfIp = req.headers['cf-connecting-ip'];
+    if (typeof cfIp === 'string' && cfIp.trim()) {
+      return normalizeIpString(cfIp);
+    }
+    const trueClientIp = req.headers['true-client-ip'];
+    if (typeof trueClientIp === 'string' && trueClientIp.trim()) {
+      return normalizeIpString(trueClientIp);
+    }
+  }
+  return normalizeIpString(String(req.ip || req.socket.remoteAddress || 'unknown'));
+}
+
+export function getClientSubnet(req: Request): string {
+  const ip = getClientIp(req);
+  const ipv4Parts = ip.split('.');
+  if (ipv4Parts.length === 4 && ipv4Parts.every((p) => /^\d{1,3}$/.test(p))) {
+    return `${ipv4Parts[0]}.${ipv4Parts[1]}.${ipv4Parts[2]}.0/24`;
+  }
+  if (ip.includes(':')) {
+    const segs = ip.split(':').filter(Boolean);
+    return `${segs.slice(0, 3).join(':')}::/48`;
+  }
+  return ip;
 }
 
 export function hashClientIp(req: Request, salt: string): string {
   return crypto
     .createHash('sha256')
-    .update(`${salt}:${getClientIp(req)}`)
+    .update(`${salt}:ip:${getClientIp(req)}`)
+    .digest('hex')
+    .slice(0, 32);
+}
+
+export function hashClientSubnet(req: Request, salt: string): string {
+  return crypto
+    .createHash('sha256')
+    .update(`${salt}:subnet:${getClientSubnet(req)}`)
     .digest('hex')
     .slice(0, 32);
 }
@@ -136,26 +181,39 @@ export function createRateLimiter(opts: {
   };
 }
 
-// Per-email consecutive failed-login lockout (5 failures within 15m -> 15m lockout)
+// Per-email consecutive failed-login lockout (5 failures within 15m -> 15m lockout for that email ONLY)
+// Plus failed-only IP credential-stuffing spray protection (20 failed attempts within 10m -> 10m IP block)
 const LOGIN_LOCK_WINDOW_MS = 15 * 60 * 1000;
 const LOGIN_LOCK_MAX_FAILURES = 5;
+const IP_SPRAY_WINDOW_MS = 10 * 60 * 1000;
+const IP_SPRAY_MAX_FAILURES = 20;
 
-interface LoginFailureState {
+interface FailureState {
   timestamps: number[];
   lockedUntil: number;
 }
 
-const loginFailures = new Map<string, LoginFailureState>();
+const loginFailures = new Map<string, FailureState>();
+const ipLoginFailures = new Map<string, FailureState>();
 
 const loginSweep = setInterval(() => {
   const now = Date.now();
-  const cutoff = now - LOGIN_LOCK_WINDOW_MS;
+  const emailCutoff = now - LOGIN_LOCK_WINDOW_MS;
   for (const [email, state] of loginFailures.entries()) {
-    const kept = state.timestamps.filter((t) => t > cutoff);
+    const kept = state.timestamps.filter((t) => t > emailCutoff);
     if (kept.length === 0 && state.lockedUntil <= now) {
       loginFailures.delete(email);
     } else {
       loginFailures.set(email, { timestamps: kept, lockedUntil: state.lockedUntil });
+    }
+  }
+  const ipCutoff = now - IP_SPRAY_WINDOW_MS;
+  for (const [ip, state] of ipLoginFailures.entries()) {
+    const kept = state.timestamps.filter((t) => t > ipCutoff);
+    if (kept.length === 0 && state.lockedUntil <= now) {
+      ipLoginFailures.delete(ip);
+    } else {
+      ipLoginFailures.set(ip, { timestamps: kept, lockedUntil: state.lockedUntil });
     }
   }
 }, 60_000);
@@ -175,25 +233,56 @@ export function isLoginLocked(email: string): { locked: boolean; retryAfterSec: 
   return { locked: false, retryAfterSec: 0 };
 }
 
-export function recordLoginFailure(email: string): void {
-  const key = email.trim().toLowerCase();
-  if (!key) return;
+export function isIpLoginSprayBlocked(ip: string): { locked: boolean; retryAfterSec: number } {
+  const key = ip.trim();
+  const state = ipLoginFailures.get(key);
+  if (!state) return { locked: false, retryAfterSec: 0 };
   const now = Date.now();
-  const cutoff = now - LOGIN_LOCK_WINDOW_MS;
-  const current = loginFailures.get(key);
-  const timestamps = (current?.timestamps || []).filter((t) => t > cutoff);
-  timestamps.push(now);
+  if (state.lockedUntil > now) {
+    return {
+      locked: true,
+      retryAfterSec: Math.max(1, Math.ceil((state.lockedUntil - now) / 1000)),
+    };
+  }
+  return { locked: false, retryAfterSec: 0 };
+}
 
-  let lockedUntil = current?.lockedUntil || 0;
-  if (timestamps.length >= LOGIN_LOCK_MAX_FAILURES) {
-    lockedUntil = now + LOGIN_LOCK_WINDOW_MS;
+export function recordLoginFailure(email: string, ip?: string): void {
+  const now = Date.now();
+
+  const key = email.trim().toLowerCase();
+  if (key) {
+    const cutoff = now - LOGIN_LOCK_WINDOW_MS;
+    const current = loginFailures.get(key);
+    const timestamps = (current?.timestamps || []).filter((t) => t > cutoff);
+    timestamps.push(now);
+    let lockedUntil = current?.lockedUntil || 0;
+    if (timestamps.length >= LOGIN_LOCK_MAX_FAILURES) {
+      lockedUntil = now + LOGIN_LOCK_WINDOW_MS;
+    }
+    if (!loginFailures.has(key) && loginFailures.size >= MAX_BUCKETS) {
+      const firstKey = loginFailures.keys().next().value;
+      if (firstKey !== undefined) loginFailures.delete(firstKey);
+    }
+    loginFailures.set(key, { timestamps, lockedUntil });
   }
 
-  if (!loginFailures.has(key) && loginFailures.size >= MAX_BUCKETS) {
-    const firstKey = loginFailures.keys().next().value;
-    if (firstKey !== undefined) loginFailures.delete(firstKey);
+  if (ip && ip.trim()) {
+    const ipKey = ip.trim();
+    const cutoff = now - IP_SPRAY_WINDOW_MS;
+    const current = ipLoginFailures.get(ipKey);
+    const timestamps = (current?.timestamps || []).filter((t) => t > cutoff);
+    timestamps.push(now);
+    let lockedUntil = current?.lockedUntil || 0;
+    if (timestamps.length >= IP_SPRAY_MAX_FAILURES) {
+      lockedUntil = now + IP_SPRAY_WINDOW_MS;
+    }
+    if (!ipLoginFailures.has(ipKey) && ipLoginFailures.size >= MAX_BUCKETS) {
+      const firstKey = ipLoginFailures.keys().next().value;
+      if (firstKey !== undefined) ipLoginFailures.delete(firstKey);
+    }
+    ipLoginFailures.set(ipKey, { timestamps, lockedUntil });
   }
-  loginFailures.set(key, { timestamps, lockedUntil });
 }
 
 export function clearLoginFailures(email: string): void {
@@ -201,9 +290,9 @@ export function clearLoginFailures(email: string): void {
   loginFailures.delete(key);
 }
 
-// Per-IP successful account creation quota (max 4 accounts per 60 minutes)
+// Per-IP successful account creation quota (max 6 accounts per 60 minutes)
 const ACCOUNT_QUOTA_WINDOW_MS = 60 * 60 * 1000;
-const ACCOUNT_QUOTA_MAX = 4;
+const ACCOUNT_QUOTA_MAX = 6;
 const accountCreationsByIp = new Map<string, number[]>();
 
 const accountSweep = setInterval(() => {
@@ -240,6 +329,36 @@ export function recordAccountCreatedForIp(ip: string): void {
     if (firstKey !== undefined) accountCreationsByIp.delete(firstKey);
   }
   accountCreationsByIp.set(ip, kept);
+}
+
+// Unique view deduplicator per (storeUserId, ipHash) with 30m TTL
+const uniqueViewCache = new Map<string, number>();
+
+const viewSweep = setInterval(() => {
+  const now = Date.now();
+  for (const [k, exp] of uniqueViewCache.entries()) {
+    if (exp <= now) uniqueViewCache.delete(k);
+  }
+}, 60_000);
+viewSweep.unref();
+
+export function shouldCountUniqueView(
+  storeUserId: number,
+  ipHash: string,
+  windowMs = 30 * 60 * 1000
+): boolean {
+  const now = Date.now();
+  const key = `${storeUserId}:${ipHash}`;
+  const exp = uniqueViewCache.get(key);
+  if (exp && exp > now) {
+    return false;
+  }
+  if (!uniqueViewCache.has(key) && uniqueViewCache.size >= MAX_BUCKETS) {
+    const firstKey = uniqueViewCache.keys().next().value;
+    if (firstKey !== undefined) uniqueViewCache.delete(firstKey);
+  }
+  uniqueViewCache.set(key, now + windowMs);
+  return true;
 }
 
 export const RESERVED_HANDLES = new Set<string>([
@@ -328,6 +447,14 @@ export function isReservedHandle(raw: string): boolean {
   return false;
 }
 
+export const RESERVED_SYSTEM_EMAILS = new Set<string>([
+  'admin@cashkit.vn',
+  'seller@cashkit.vn',
+  'root@cashkit.vn',
+  'support@cashkit.vn',
+  'owner@cashkit.vn',
+]);
+
 export const DISPOSABLE_EMAIL_DOMAINS = new Set<string>([
   'mailinator.com',
   'yopmail.com',
@@ -345,21 +472,64 @@ export const DISPOSABLE_EMAIL_DOMAINS = new Set<string>([
   'getnada.com',
   'mohmal.com',
   'throwawaymail.com',
+  'example.com',
+  'example.org',
+  'example.net',
+  'test.com',
+  'invalid',
+  'localhost',
+  'mailnesia.com',
+  'inboxkitten.com',
+  'burnermail.io',
+  'tempail.com',
+  'emailondeck.com',
+  'mintemail.com',
+  'mytemp.email',
+  'nada.email',
+  'tmpmail.net',
+  'tmpmail.org',
 ]);
 
 const EMAIL_RE = /^[a-z0-9._%+-]+@([a-z0-9-]+\.)+[a-z]{2,24}$/i;
 
+export function canonicalizeEmail(rawEmail: string): string {
+  const lower = rawEmail.trim().toLowerCase();
+  const atIdx = lower.lastIndexOf('@');
+  if (atIdx <= 0) return lower;
+  let local = lower.slice(0, atIdx);
+  let domain = lower.slice(atIdx + 1);
+  const plusIdx = local.indexOf('+');
+  if (plusIdx !== -1) {
+    local = local.slice(0, plusIdx);
+  }
+  if (domain === 'gmail.com' || domain === 'googlemail.com') {
+    domain = 'gmail.com';
+    local = local.replace(/\./g, '');
+  }
+  return `${local}@${domain}`;
+}
+
 export function validateEmailAddress(raw: unknown): {
   ok: boolean;
   email: string;
+  canonicalEmail: string;
   error?: string;
 } {
   if (typeof raw !== 'string') {
-    return { ok: false, email: '', error: 'Email không hợp lệ.' };
+    return { ok: false, email: '', canonicalEmail: '', error: 'Email không hợp lệ.' };
   }
   const email = asString(raw, 120).toLowerCase();
   if (email.length < 5 || email.length > 120 || email.includes('..') || !EMAIL_RE.test(email)) {
-    return { ok: false, email, error: 'Email không hợp lệ.' };
+    return { ok: false, email, canonicalEmail: '', error: 'Email không hợp lệ.' };
+  }
+  const canonicalEmail = canonicalizeEmail(email);
+  if (RESERVED_SYSTEM_EMAILS.has(email) || RESERVED_SYSTEM_EMAILS.has(canonicalEmail)) {
+    return {
+      ok: false,
+      email,
+      canonicalEmail,
+      error: 'Email này thuộc danh sách hệ thống bảo lưu, vui lòng dùng email cá nhân của bạn.',
+    };
   }
   const domain = email.split('@')[1] || '';
   const domainParts = domain.split('.');
@@ -368,10 +538,11 @@ export function validateEmailAddress(raw: unknown): {
     return {
       ok: false,
       email,
+      canonicalEmail,
       error: 'Vui lòng sử dụng email thật (không hỗ trợ email rác / tạm thời).',
     };
   }
-  return { ok: true, email };
+  return { ok: true, email, canonicalEmail };
 }
 
 export function validatePasswordStrength(raw: unknown): { ok: boolean; error?: string } {
@@ -388,4 +559,202 @@ export function validatePasswordStrength(raw: unknown): { ok: boolean; error?: s
     };
   }
   return { ok: true };
+}
+
+const PHONE_RE = /^\+?[0-9][0-9\s.-]{7,15}$/;
+
+export function validateContactInfo(raw: unknown): {
+  ok: boolean;
+  contact: string;
+  error?: string;
+} {
+  const clean = asString(raw, 120);
+  if (!clean) {
+    return {
+      ok: false,
+      contact: '',
+      error: 'Vui lòng nhập số điện thoại/Zalo (8–15 số) hoặc email thật hợp lệ.',
+    };
+  }
+  if (clean.includes('@')) {
+    const check = validateEmailAddress(clean);
+    if (!check.ok) {
+      return { ok: false, contact: '', error: check.error };
+    }
+    return { ok: true, contact: check.email };
+  }
+  const digits = clean.replace(/\D/g, '');
+  if (!PHONE_RE.test(clean) || digits.length < 8 || digits.length > 15) {
+    return {
+      ok: false,
+      contact: '',
+      error: 'Vui lòng nhập số điện thoại/Zalo (8–15 số) hoặc email thật hợp lệ.',
+    };
+  }
+  return { ok: true, contact: clean };
+}
+
+function isPrivateOrLocalHostname(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h || h === 'localhost' || h === '0.0.0.0' || h === '::1' || h.endsWith('.local')) {
+    return true;
+  }
+  if (h.startsWith('127.') || h.startsWith('10.') || h.startsWith('169.254.') || h.startsWith('192.168.')) {
+    return true;
+  }
+  const m172 = h.match(/^172\.(\d{1,3})\./);
+  if (m172) {
+    const second = Number(m172[1]);
+    if (second >= 16 && second <= 31) return true;
+  }
+  if (h.startsWith('fc') || h.startsWith('fd') || h.startsWith('fe80:')) {
+    return true;
+  }
+  return false;
+}
+
+export function validateSafeExternalUrl(
+  raw: unknown,
+  opts?: { httpsOnly?: boolean; allowEmpty?: boolean }
+): { ok: boolean; url: string; error?: string } {
+  const str = asString(raw, 500);
+  if (!str) {
+    if (opts?.allowEmpty) return { ok: true, url: '' };
+    return { ok: false, url: '', error: 'Đường dẫn không hợp lệ.' };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(str);
+  } catch {
+    return { ok: false, url: '', error: 'Đường dẫn URL không đúng định dạng.' };
+  }
+  const httpsOnly = opts?.httpsOnly !== false;
+  if (httpsOnly) {
+    if (parsed.protocol !== 'https:') {
+      return { ok: false, url: '', error: 'Đường dẫn bắt buộc phải sử dụng giao thức https://.' };
+    }
+  } else if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return {
+      ok: false,
+      url: '',
+      error: 'Đường dẫn chỉ hỗ trợ giao thức http:// hoặc https://.',
+    };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, url: '', error: 'Đường dẫn không được chứa thông tin đăng nhập.' };
+  }
+  if (isPrivateOrLocalHostname(parsed.hostname)) {
+    return { ok: false, url: '', error: 'Không cho phép đường dẫn nội bộ / localhost.' };
+  }
+  return { ok: true, url: parsed.toString() };
+}
+
+export function maskEmail(raw: string): string {
+  const clean = (raw || '').trim();
+  const at = clean.indexOf('@');
+  if (at <= 0) return clean ? '***' : '';
+  const local = clean.slice(0, at);
+  const domain = clean.slice(at + 1);
+  const prefix = local.slice(0, Math.min(2, local.length));
+  return `${prefix}***@${domain}`;
+}
+
+export function maskPhone(raw: string): string {
+  const digits = (raw || '').replace(/\D/g, '');
+  if (digits.length < 6) return raw ? '***' : '';
+  return `${digits.slice(0, 3)}***${digits.slice(-3)}`;
+}
+
+export function inspectImageBuffer(buf: Buffer): {
+  valid: boolean;
+  mime?: 'image/png' | 'image/jpeg' | 'image/webp';
+  width?: number;
+  height?: number;
+} {
+  if (!Buffer.isBuffer(buf) || buf.length < 24) {
+    return { valid: false };
+  }
+
+  // PNG: 89 50 4E 47 0D 0A 1A 0A + IHDR
+  if (
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a &&
+    buf.toString('ascii', 12, 16) === 'IHDR'
+  ) {
+    const width = buf.readUInt32BE(16);
+    const height = buf.readUInt32BE(20);
+    if (width >= 1 && height >= 1 && width <= 8192 && height <= 8192) {
+      return { valid: true, mime: 'image/png', width, height };
+    }
+    return { valid: false };
+  }
+
+  // WebP: RIFF....WEBP
+  if (
+    buf.length >= 30 &&
+    buf.toString('ascii', 0, 4) === 'RIFF' &&
+    buf.toString('ascii', 8, 12) === 'WEBP'
+  ) {
+    const chunk = buf.toString('ascii', 12, 16);
+    let width = 0;
+    let height = 0;
+    if (chunk === 'VP8 ' && buf[23] === 0x9d && buf[24] === 0x01 && buf[25] === 0x2a) {
+      width = buf.readUInt16LE(26) & 0x3fff;
+      height = buf.readUInt16LE(28) & 0x3fff;
+    } else if (chunk === 'VP8L' && buf[20] === 0x2f) {
+      const bits = buf.readUInt32LE(21);
+      width = (bits & 0x3fff) + 1;
+      height = ((bits >> 14) & 0x3fff) + 1;
+    } else if (chunk === 'VP8X') {
+      width = (buf[24] | (buf[25] << 8) | (buf[26] << 16)) + 1;
+      height = (buf[27] | (buf[28] << 8) | (buf[29] << 16)) + 1;
+    }
+    if (width >= 1 && height >= 1 && width <= 8192 && height <= 8192) {
+      return { valid: true, mime: 'image/webp', width, height };
+    }
+    return { valid: false };
+  }
+
+  // JPEG: FF D8
+  if (buf[0] === 0xff && buf[1] === 0xd8) {
+    let offset = 2;
+    while (offset + 9 < buf.length) {
+      if (buf[offset] !== 0xff) break;
+      while (offset < buf.length && buf[offset] === 0xff) offset++;
+      if (offset >= buf.length) break;
+      const marker = buf[offset];
+      offset++;
+      if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+        continue;
+      }
+      if (marker === 0xd9 || marker === 0xda) break;
+      if (offset + 2 > buf.length) break;
+      const segLen = buf.readUInt16BE(offset);
+      if (segLen < 2 || offset + segLen > buf.length) break;
+      const isSof =
+        marker >= 0xc0 &&
+        marker <= 0xcf &&
+        marker !== 0xc4 &&
+        marker !== 0xc8 &&
+        marker !== 0xcc;
+      if (isSof && offset + 7 < buf.length) {
+        const height = buf.readUInt16BE(offset + 3);
+        const width = buf.readUInt16BE(offset + 5);
+        if (width >= 1 && height >= 1 && width <= 8192 && height <= 8192) {
+          return { valid: true, mime: 'image/jpeg', width, height };
+        }
+        return { valid: false };
+      }
+      offset += segLen;
+    }
+    return { valid: false };
+  }
+
+  return { valid: false };
 }

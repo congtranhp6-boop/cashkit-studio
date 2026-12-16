@@ -1,5 +1,4 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
-import JSZip from 'jszip';
 import {
   BookmarkPlus,
   Crown,
@@ -91,8 +90,13 @@ function drawRoundedRect(
   ctx.closePath();
 }
 
-function renderToCanvas(canvas: HTMLCanvasElement, img: HTMLImageElement, cfg: StudioConfig) {
-  const base: number = cfg.resolution;
+function renderToCanvas(
+  canvas: HTMLCanvasElement,
+  img: HTMLImageElement,
+  cfg: StudioConfig,
+  isPaidUser: boolean
+) {
+  const base: number = !isPaidUser && cfg.resolution > 1080 ? 1080 : cfg.resolution;
   let w: number = base;
   let h: number = base;
   if (cfg.aspect === '9:16') {
@@ -334,7 +338,7 @@ export function StudioPage() {
   const redrawPreview = useCallback(() => {
     const canvas = previewCanvasRef.current;
     if (!canvas || !activeImage) return;
-    renderToCanvas(canvas, activeImage.img, cfg);
+    renderToCanvas(canvas, activeImage.img, cfg, Boolean(user?.isPaid));
     canvas.toBlob(
       (blob) => {
         if (blob) setOutputBytes(blob.size);
@@ -342,7 +346,7 @@ export function StudioPage() {
       cfg.format,
       cfg.quality
     );
-  }, [activeImage, cfg]);
+  }, [activeImage, cfg, user?.isPaid]);
 
   useEffect(() => {
     redrawPreview();
@@ -390,15 +394,31 @@ export function StudioPage() {
     setActiveIdx(0);
   };
 
-  const handleResolutionChange = (res: 1080 | 2048) => {
-    if (res === 2048 && !user?.isPaid) {
-      openUpgradeModal('Xuất ảnh độ phân giải siêu nét 2K/4K dành cho tài khoản Pro & Lifetime!');
-      return;
+  const handleResolutionChange = async (res: 1080 | 2048) => {
+    if (res === 2048) {
+      try {
+        await apiFetch('/api/studio/pro-access');
+      } catch (err) {
+        if (err instanceof ApiError && err.code === 'PLAN_LIMIT_REACHED') {
+          openUpgradeModal(err.message);
+          return;
+        }
+        openUpgradeModal('Xuất ảnh độ phân giải siêu nét 2K/4K dành cho tài khoản Pro & Lifetime!');
+        return;
+      }
     }
     setCfg((c) => ({ ...c, resolution: res }));
   };
 
   const extFromMime = (mime: string) => (mime === 'image/png' ? 'png' : mime === 'image/jpeg' ? 'jpg' : 'webp');
+
+  const blobToBase64 = (blob: Blob): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error('Không thể đọc dữ liệu ảnh.'));
+      reader.readAsDataURL(blob);
+    });
 
   const downloadSingle = () => {
     const canvas = previewCanvasRef.current;
@@ -426,26 +446,49 @@ export function StudioPage() {
     setExporting(true);
     setStatusMsg('');
     try {
-      const zip = new JSZip();
       const offscreen = document.createElement('canvas');
       const ext = extFromMime(cfg.format);
+      const filesPayload: Array<{ name: string; dataBase64: string }> = [];
 
       for (let i = 0; i < images.length; i++) {
         const item = images[i];
-        renderToCanvas(offscreen, item.img, cfg);
+        renderToCanvas(offscreen, item.img, cfg, Boolean(user?.isPaid));
         const blob = await new Promise<Blob>((resolve) =>
           offscreen.toBlob((b) => resolve(b!), cfg.format, cfg.quality)
         );
         const baseName = item.name.replace(/\.[^.]+$/, '');
-        zip.file(`${String(i + 1).padStart(2, '0')}-${baseName}-cashkit.${ext}`, blob);
+        const dataBase64 = await blobToBase64(blob);
+        filesPayload.push({
+          name: `${baseName}.${ext}`,
+          dataBase64,
+        });
       }
 
-      const zipBlob = await zip.generateAsync({ type: 'blob' });
+      const res = await fetch('/api/studio/batch-zip', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ files: filesPayload }),
+      });
+
+      if (!res.ok) {
+        const errData = (await res.json().catch(() => ({}))) as { code?: string; error?: string };
+        if (res.status === 402 || errData.code === 'PLAN_LIMIT_REACHED') {
+          openUpgradeModal(
+            errData.error || 'Tính năng xuất hàng loạt 2K / ZIP dành cho gói Pro / Lifetime!'
+          );
+          return;
+        }
+        setStatusMsg(`⚠️ ${errData.error || 'Không thể đóng gói file ZIP.'}`);
+        return;
+      }
+
+      const zipBlob = await res.blob();
       const a = document.createElement('a');
       a.href = URL.createObjectURL(zipBlob);
       a.download = `cashkit-batch-${images.length}-anh.zip`;
       a.click();
-      setStatusMsg(`✓ Đã xuất thành công ${images.length} ảnh vào file .ZIP!`);
+      setStatusMsg(`✓ Đã xuất thành công ${images.length} ảnh vào file .ZIP (đóng gói an toàn trên server)!`);
     } finally {
       setExporting(false);
     }

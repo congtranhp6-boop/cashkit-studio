@@ -6,6 +6,7 @@ import { getSetting, setSetting } from './db.ts';
 export interface UserRow {
   id: number;
   email: string;
+  canonical_email?: string;
   password_hash: string;
   name: string;
   handle: string;
@@ -18,8 +19,11 @@ export interface UserRow {
   bank_bin: string;
   bank_account_no: string;
   bank_account_name: string;
+  email_verified?: number;
   token_version?: number;
   registered_ip_hash?: string;
+  registered_subnet_hash?: string;
+  device_id_hash?: string;
   created_at: number;
 }
 
@@ -32,6 +36,7 @@ export interface SafeUser {
   plan: 'free' | 'pro' | 'lifetime';
   effectivePlan: 'free' | 'pro' | 'lifetime';
   isPaid: boolean;
+  email_verified: boolean;
   plan_expires_at: number | null;
   ref_code: string;
   referred_by_user_id: number | null;
@@ -39,8 +44,6 @@ export interface SafeUser {
   bank_bin: string;
   bank_account_no: string;
   bank_account_name: string;
-  token_version?: number;
-  registered_ip_hash?: string;
   created_at: number;
 }
 
@@ -222,7 +225,7 @@ export function setSessionCookie(res: Response, token: string): void {
   if (isProd && process.env.COOKIE_SECURE !== 'false') {
     parts.push('Secure');
   }
-  res.setHeader('Set-Cookie', parts.join('; '));
+  res.append('Set-Cookie', parts.join('; '));
 }
 
 export function clearSessionCookie(res: Response): void {
@@ -237,7 +240,7 @@ export function clearSessionCookie(res: Response): void {
   if (isProd && process.env.COOKIE_SECURE !== 'false') {
     parts.push('Secure');
   }
-  res.setHeader('Set-Cookie', parts.join('; '));
+  res.append('Set-Cookie', parts.join('; '));
 }
 
 export function isPaidPlan(user: Pick<UserRow, 'role' | 'plan' | 'plan_expires_at'>): boolean {
@@ -266,6 +269,7 @@ export function toSafeUser(row: UserRow): SafeUser {
     plan: row.plan,
     effectivePlan,
     isPaid: paid,
+    email_verified: Boolean(row.email_verified || row.role === 'admin'),
     plan_expires_at: row.plan_expires_at,
     ref_code: row.ref_code,
     referred_by_user_id: row.referred_by_user_id,

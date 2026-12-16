@@ -2,7 +2,7 @@ import { Router } from 'express';
 import type { DatabaseSync } from 'node:sqlite';
 import { requireAdmin, type AuthedRequest } from '../auth.ts';
 import { getSettingsMap, setSetting } from '../db.ts';
-import { asString } from '../security.ts';
+import { asString, isDemoMode } from '../security.ts';
 import { processBankTransactions, settleSaasOrder } from './billingRoutes.ts';
 
 export function createAdminRouter(db: DatabaseSync): Router {
@@ -104,7 +104,7 @@ export function createAdminRouter(db: DatabaseSync): Router {
       coupons,
       payouts,
       settings,
-      demoMode: process.env.DEMO_MODE !== 'false',
+      demoMode: isDemoMode(),
     });
   });
 

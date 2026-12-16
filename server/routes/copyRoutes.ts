@@ -1,14 +1,29 @@
 import { Router } from 'express';
 import type { DatabaseSync } from 'node:sqlite';
+import JSZip from 'jszip';
 import { requireAuth, type AuthedRequest } from '../auth.ts';
 import { getSetting } from '../db.ts';
-import { asString, createRateLimiter, getClientIp } from '../security.ts';
+import { asString, createRateLimiter, getClientIp, inspectImageBuffer } from '../security.ts';
 import { generateMarketingCopy, type CopyFramework } from '../copyEngine.ts';
 
 const FREE_DAILY_COPY_LIMIT = 5;
+const FREE_STUDIO_BATCH_LIMIT = 3;
+const MAX_STUDIO_BATCH_FILES = 30;
+const MAX_SINGLE_IMAGE_BYTES = 4 * 1024 * 1024;
 
 export function createCopyAndStudioRouter(db: DatabaseSync): Router {
   const router = Router();
+
+  const studioZipLimiter = createRateLimiter({
+    windowMs: 5 * 60 * 1000,
+    max: 6,
+    keyPrefix: 'studio_zip',
+    keyFn: (req) => {
+      const uid = (req as AuthedRequest).user?.id;
+      return uid ? `u:${uid}` : `ip:${getClientIp(req)}`;
+    },
+    message: 'Bạn xuất file ZIP quá nhanh. Vui lòng đợi vài phút rồi thử lại.',
+  });
 
   const copyLimiter = createRateLimiter({
     windowMs: 5 * 60 * 1000,
@@ -183,6 +198,98 @@ export function createCopyAndStudioRouter(db: DatabaseSync): Router {
       usedToday: usedToday + 1,
       dailyLimit: req.user!.isPaid ? null : FREE_DAILY_COPY_LIMIT,
     });
+  });
+
+  // ---- Photo Studio Server-Side Pro Gate & Batch ZIP Export ----
+  router.get('/studio/pro-access', requireAuth, (req: AuthedRequest, res) => {
+    if (!req.user!.isPaid) {
+      res.status(402).json({
+        code: 'PLAN_LIMIT_REACHED',
+        error: 'Xuất ảnh siêu nét 2K Ultra & nén ZIP hàng loạt trên 3 ảnh dành cho gói Pro / Lifetime!',
+      });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  router.post('/studio/batch-zip', requireAuth, studioZipLimiter, async (req: AuthedRequest, res) => {
+    const body = req.body as { files?: unknown };
+    const rawFiles = Array.isArray(body.files) ? body.files : [];
+    if (rawFiles.length === 0 || rawFiles.length > MAX_STUDIO_BATCH_FILES) {
+      res.status(400).json({
+        error: `Số lượng ảnh xuất phải từ 1 đến ${MAX_STUDIO_BATCH_FILES} ảnh mỗi lượt.`,
+      });
+      return;
+    }
+
+    if (!req.user!.isPaid && rawFiles.length > FREE_STUDIO_BATCH_LIMIT) {
+      res.status(402).json({
+        code: 'PLAN_LIMIT_REACHED',
+        error: `Gói Miễn Phí chỉ xuất tối đa ${FREE_STUDIO_BATCH_LIMIT} ảnh/lượt. Nâng cấp Pro/Lifetime để xuất hàng loạt 30+ ảnh!`,
+      });
+      return;
+    }
+
+    const zip = new JSZip();
+    const seenNames = new Set<string>();
+
+    for (let i = 0; i < rawFiles.length; i++) {
+      const item = rawFiles[i] as { name?: unknown; dataBase64?: unknown };
+      if (!item || typeof item !== 'object' || typeof item.dataBase64 !== 'string') {
+        res.status(400).json({ error: 'Dữ liệu ảnh gửi lên không hợp lệ.' });
+        return;
+      }
+
+      const b64 = item.dataBase64.replace(/^data:image\/[a-z0-9.+-]+;base64,/i, '').trim();
+      if (!b64 || b64.length > 6_000_000) {
+        res.status(400).json({ error: 'Kích thước ảnh vượt quá giới hạn cho phép (4MB/ảnh).' });
+        return;
+      }
+
+      const buf = Buffer.from(b64, 'base64');
+      if (buf.length < 24 || buf.length > MAX_SINGLE_IMAGE_BYTES) {
+        res.status(400).json({ error: 'Kích thước file ảnh không hợp lệ.' });
+        return;
+      }
+
+      const meta = inspectImageBuffer(buf);
+      if (!meta.valid || !meta.width || !meta.height) {
+        res.status(400).json({ error: 'Định dạng file ảnh không hợp lệ (chỉ hỗ trợ PNG, JPEG, WebP).' });
+        return;
+      }
+
+      if (
+        !req.user!.isPaid &&
+        (Math.min(meta.width, meta.height) > 1080 || Math.max(meta.width, meta.height) > 1920)
+      ) {
+        res.status(402).json({
+          code: 'PLAN_LIMIT_REACHED',
+          error: 'Xuất ảnh độ phân giải siêu nét 2K Ultra dành cho tài khoản Pro & Lifetime!',
+        });
+        return;
+      }
+
+      const ext = meta.mime === 'image/png' ? 'png' : meta.mime === 'image/jpeg' ? 'jpg' : 'webp';
+      const rawName = asString(item.name, 80)
+        .replace(/\.[^.]+$/, '')
+        .replace(/[^a-zA-Z0-9._-]/g, '-')
+        .replace(/-+/g, '-')
+        .replace(/^-|-$/g, '');
+      let fileName = `${String(i + 1).padStart(2, '0')}-${rawName || 'photo'}-cashkit.${ext}`;
+      while (seenNames.has(fileName)) {
+        fileName = `${String(i + 1).padStart(2, '0')}-${rawName || 'photo'}-${Date.now()}.${ext}`;
+      }
+      seenNames.add(fileName);
+      zip.file(fileName, buf, { compression: 'STORE' });
+    }
+
+    const zipBuf = await zip.generateAsync({ type: 'nodebuffer', compression: 'STORE' });
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="cashkit-batch-${rawFiles.length}-anh.zip"`
+    );
+    res.send(zipBuf);
   });
 
   // ---- Photo Studio Saved Brand Presets (Pro/Lifetime Feature) ----

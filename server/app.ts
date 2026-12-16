@@ -43,8 +43,9 @@ function injectSeoMeta(html: string, title: string, description: string): string
 export function createApp(db: DatabaseSync): express.Express {
   const app = express();
   app.disable('x-powered-by');
-  app.set('trust proxy', 1);
+  app.set('trust proxy', process.env.NODE_ENV === 'production' ? 2 : 1);
   app.use(securityHeadersMiddleware);
+  app.use('/api/studio/batch-zip', express.json({ limit: '15mb' }));
   app.use(express.json({ limit: '512kb' }));
   app.use(sanitizeJsonBodyMiddleware);
   app.use(attachUser(db));

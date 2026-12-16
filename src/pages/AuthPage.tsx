@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
-import { ArrowRight, Crown, Gift, Loader2, Shield, UserCheck, Zap } from 'lucide-react';
+import { ArrowRight, Gift, Loader2, Zap } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import { getStoredRefCode, useAuth } from '../lib/authContext';
 
@@ -16,7 +16,7 @@ export function AuthPage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
-  const { refreshUser, demoMode } = useAuth();
+  const { refreshUser } = useAuth();
   const navigate = useNavigate();
 
   const submitForm = async (e: React.FormEvent) => {
@@ -37,23 +37,6 @@ export function AuthPage() {
       }
       await refreshUser();
       navigate('/app');
-    } catch (err) {
-      setError((err as Error).message);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const quickDemoLogin = async (demoEmail: string, demoPassword: string, targetPath: string) => {
-    setLoading(true);
-    setError('');
-    try {
-      await apiFetch('/api/auth/login', {
-        method: 'POST',
-        body: JSON.stringify({ email: demoEmail, password: demoPassword }),
-      });
-      await refreshUser();
-      navigate(targetPath);
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -199,40 +182,6 @@ export function AuthPage() {
               {mode === 'login' ? 'Đăng Nhập Workspace' : 'Tạo Tài Khoản Miễn Phí'}
             </button>
           </form>
-
-          {demoMode && (
-            <div className="mt-6 border-t border-slate-800 pt-5">
-              <p className="mb-3 text-center text-[11px] font-bold uppercase tracking-wider text-slate-400">
-                ⚡ Truy Cập Nhanh Chế Độ Demo (1 Click)
-              </p>
-              <div className="space-y-2.5">
-                <button
-                  type="button"
-                  disabled={loading}
-                  onClick={() => quickDemoLogin('admin@cashkit.vn', 'Admin@123456', '/app/admin')}
-                  className="flex w-full items-center justify-between rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-left text-xs font-bold text-amber-200 hover:bg-amber-500/20"
-                >
-                  <span className="flex items-center gap-2">
-                    <Shield className="h-4 w-4 text-amber-400" />
-                    Vào tài khoản Chủ Dự Án (Admin Full Quyền)
-                  </span>
-                  <Crown className="h-4 w-4 text-amber-400" />
-                </button>
-                <button
-                  type="button"
-                  disabled={loading}
-                  onClick={() => quickDemoLogin('seller@cashkit.vn', 'Seller@123456', '/app')}
-                  className="flex w-full items-center justify-between rounded-xl border border-slate-700 bg-slate-800/70 px-4 py-2.5 text-left text-xs font-bold text-slate-200 hover:bg-slate-800"
-                >
-                  <span className="flex items-center gap-2">
-                    <UserCheck className="h-4 w-4 text-emerald-400" />
-                    Vào tài khoản Seller Free (Test Paywall & VietQR)
-                  </span>
-                  <ArrowRight className="h-3.5 w-3.5 text-slate-400" />
-                </button>
-              </div>
-            </div>
-          )}
         </div>
       </div>
     </div>

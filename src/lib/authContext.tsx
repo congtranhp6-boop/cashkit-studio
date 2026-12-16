@@ -75,7 +75,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<SafeUser | null>(null);
   const [loading, setLoading] = useState(true);
   const [plans, setPlans] = useState<PlansInfo | null>(null);
-  const [demoMode, setDemoMode] = useState(true);
+  const [demoMode, setDemoMode] = useState(false);
   const [lang, setLangState] = useState<Lang>(() => {
     try {
       return (localStorage.getItem(LANG_STORAGE_KEY) as Lang) === 'en' ? 'en' : 'vi';

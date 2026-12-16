@@ -3,6 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { hashPassword } from './auth.ts';
+import { canonicalizeEmail, isDemoMode } from './security.ts';
 
 export function getSetting(db: DatabaseSync, key: string, fallback = ''): string {
   const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key) as
@@ -29,6 +30,24 @@ export function getSettingsMap(db: DatabaseSync): Record<string, string> {
   return map;
 }
 
+export function resolveOwnerAdminEmail(db: DatabaseSync): string {
+  const envEmail = process.env.ADMIN_EMAIL?.trim().toLowerCase();
+  if (envEmail && envEmail.includes('@') && envEmail !== 'admin@cashkit.vn') {
+    return envEmail;
+  }
+  const secretSource =
+    process.env.SEPAY_WEBHOOK_SECRET?.trim() ||
+    process.env.JWT_SECRET?.trim() ||
+    getSetting(db, 'webhook_secret', '') ||
+    getSetting(db, 'jwt_secret', 'cashkit-studio');
+  const tag = crypto
+    .createHmac('sha256', secretSource)
+    .update('cashkit-admin-email-v1')
+    .digest('hex')
+    .slice(0, 8);
+  return `cong.${tag}@cashkit.vn`;
+}
+
 export function createDatabase(customPath?: string): DatabaseSync {
   const dbPath = customPath || process.env.DB_PATH || path.join(process.cwd(), 'data', 'ktol.sqlite');
   if (dbPath !== ':memory:') {
@@ -53,6 +72,7 @@ export function createDatabase(customPath?: string): DatabaseSync {
     CREATE TABLE IF NOT EXISTS users (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       email TEXT NOT NULL UNIQUE,
+      canonical_email TEXT NOT NULL DEFAULT '',
       password_hash TEXT NOT NULL,
       name TEXT NOT NULL,
       handle TEXT NOT NULL UNIQUE,
@@ -65,8 +85,11 @@ export function createDatabase(customPath?: string): DatabaseSync {
       bank_bin TEXT NOT NULL DEFAULT '970415',
       bank_account_no TEXT NOT NULL DEFAULT '',
       bank_account_name TEXT NOT NULL DEFAULT '',
+      email_verified INTEGER NOT NULL DEFAULT 0,
       token_version INTEGER NOT NULL DEFAULT 1,
       registered_ip_hash TEXT NOT NULL DEFAULT '',
+      registered_subnet_hash TEXT NOT NULL DEFAULT '',
+      device_id_hash TEXT NOT NULL DEFAULT '',
       created_at INTEGER NOT NULL
     );
 
@@ -197,6 +220,7 @@ export function createDatabase(customPath?: string): DatabaseSync {
       amount_vnd INTEGER NOT NULL,
       status TEXT NOT NULL DEFAULT 'pending',
       payer_note TEXT NOT NULL DEFAULT '',
+      buyer_ip_hash TEXT NOT NULL DEFAULT '',
       paid_at INTEGER,
       created_at INTEGER NOT NULL
     );
@@ -280,11 +304,34 @@ function runMigrations(db: DatabaseSync): void {
   const userCols = new Set(
     (db.prepare('PRAGMA table_info(users)').all() as Array<{ name: string }>).map((c) => c.name)
   );
+  if (!userCols.has('canonical_email')) {
+    db.exec("ALTER TABLE users ADD COLUMN canonical_email TEXT NOT NULL DEFAULT '';");
+  }
+  if (!userCols.has('email_verified')) {
+    db.exec('ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0;');
+  }
   if (!userCols.has('token_version')) {
     db.exec('ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1;');
   }
   if (!userCols.has('registered_ip_hash')) {
     db.exec("ALTER TABLE users ADD COLUMN registered_ip_hash TEXT NOT NULL DEFAULT '';");
+  }
+  if (!userCols.has('registered_subnet_hash')) {
+    db.exec("ALTER TABLE users ADD COLUMN registered_subnet_hash TEXT NOT NULL DEFAULT '';");
+  }
+  if (!userCols.has('device_id_hash')) {
+    db.exec("ALTER TABLE users ADD COLUMN device_id_hash TEXT NOT NULL DEFAULT '';");
+  }
+
+  // Backfill canonical_email for existing rows
+  const missingCanonical = db
+    .prepare("SELECT id, email FROM users WHERE canonical_email = ''")
+    .all() as Array<{ id: number; email: string }>;
+  for (const row of missingCanonical) {
+    db.prepare('UPDATE users SET canonical_email = ? WHERE id = ?').run(
+      canonicalizeEmail(row.email),
+      row.id
+    );
   }
 
   const invoiceCols = new Set(
@@ -292,6 +339,32 @@ function runMigrations(db: DatabaseSync): void {
   );
   if (!invoiceCols.has('paid_source')) {
     db.exec("ALTER TABLE invoices ADD COLUMN paid_source TEXT NOT NULL DEFAULT '';");
+  }
+
+  // Deduplicate any legacy colliding invoice_number values before enforcing UNIQUE index
+  const allInv = db
+    .prepare('SELECT id, invoice_number FROM invoices ORDER BY id ASC')
+    .all() as Array<{ id: number; invoice_number: string }>;
+  const seenNumbers = new Set<string>();
+  for (const inv of allInv) {
+    const upper = inv.invoice_number.toUpperCase();
+    if (seenNumbers.has(upper)) {
+      const uniqueNum = `${inv.invoice_number}-${inv.id}`;
+      db.prepare('UPDATE invoices SET invoice_number = ? WHERE id = ?').run(uniqueNum, inv.id);
+      seenNumbers.add(uniqueNum.toUpperCase());
+    } else {
+      seenNumbers.add(upper);
+    }
+  }
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_invoices_number_unique ON invoices(invoice_number);');
+
+  const storeOrderCols = new Set(
+    (db.prepare('PRAGMA table_info(store_orders)').all() as Array<{ name: string }>).map(
+      (c) => c.name
+    )
+  );
+  if (!storeOrderCols.has('buyer_ip_hash')) {
+    db.exec("ALTER TABLE store_orders ADD COLUMN buyer_ip_hash TEXT NOT NULL DEFAULT '';");
   }
 }
 
@@ -324,12 +397,18 @@ function seedInitialData(db: DatabaseSync): void {
     setSetting(db, 'bank_bin', '970415');
     setSetting(db, 'bank_account_no', '100889091429');
     setSetting(db, 'bank_account_name', 'TRAN THANH CONG');
-    db.prepare(`UPDATE users SET bank_bin = '970415', bank_account_no = '100889091429', bank_account_name = 'TRAN THANH CONG' WHERE bank_account_no = '786898989'`).run();
-    db.prepare(`UPDATE store_profiles SET bank_bin = '970415', bank_account_no = '100889091429', bank_account_name = 'TRAN THANH CONG' WHERE bank_account_no = '786898989'`).run();
-    db.prepare(`UPDATE invoices SET bank_bin = '970415', bank_account_no = '100889091429', bank_account_name = 'TRAN THANH CONG' WHERE bank_account_no = '786898989'`).run();
+    db.prepare(
+      `UPDATE users SET bank_bin = '970415', bank_account_no = '100889091429', bank_account_name = 'TRAN THANH CONG' WHERE bank_account_no = '786898989'`
+    ).run();
+    db.prepare(
+      `UPDATE store_profiles SET bank_bin = '970415', bank_account_no = '100889091429', bank_account_name = 'TRAN THANH CONG' WHERE bank_account_no = '786898989'`
+    ).run();
+    db.prepare(
+      `UPDATE invoices SET bank_bin = '970415', bank_account_no = '100889091429', bank_account_name = 'TRAN THANH CONG' WHERE bank_account_no = '786898989'`
+    ).run();
   }
 
-  // Purge disposable test spam accounts (cascades via foreign_keys = ON) & prune expired revoked tokens
+  // Purge disposable test spam accounts & expired revoked tokens
   db.prepare(
     `DELETE FROM users
      WHERE role != 'admin'
@@ -342,42 +421,84 @@ function seedInitialData(db: DatabaseSync): void {
   ).run();
   db.prepare('DELETE FROM revoked_tokens WHERE expires_at < ?').run(Date.now());
 
-  // Always sync Admin password from ADMIN_PASSWORD env var if provided (secure for public GitHub repos)
+  // Production hygiene: eliminate demo seller account, fake seeded demo records & unsafe non-https seller URLs
+  if (!isDemoMode()) {
+    db.prepare(
+      `DELETE FROM users
+       WHERE role != 'admin'
+         AND (
+           LOWER(email) IN ('seller@cashkit.vn', 'admin@cashkit.vn')
+           OR LOWER(handle) = 'minhshop'
+         )`
+    ).run();
+    db.prepare(`DELETE FROM invoices WHERE slug IN ('INV-DEMO-01', 'INV-MINH-01', 'INV-MINH-02')`).run();
+    db.prepare(`DELETE FROM saas_orders WHERE order_code = 'CKPSEED001'`).run();
+    db.prepare(
+      `DELETE FROM store_leads WHERE contact IN ('0934 555 888 (Zalo)', 'thuha.ecom@gmail.com')`
+    ).run();
+    db.prepare(
+      `UPDATE store_products
+       SET delivery_url = '', active = 0
+       WHERE user_id IN (SELECT id FROM users WHERE role != 'admin')
+         AND delivery_url != ''
+         AND LOWER(delivery_url) NOT LIKE 'https://%'`
+    ).run();
+  }
+
+  const ownerAdminEmail = resolveOwnerAdminEmail(db);
   const envAdminPassword = process.env.ADMIN_PASSWORD?.trim();
   const userCount = (db.prepare('SELECT COUNT(*) as c FROM users').get() as { c: number }).c;
+
   if (userCount > 0) {
-    if (envAdminPassword && envAdminPassword.length >= 8 && envAdminPassword.length <= 128) {
-      db.prepare(`UPDATE users SET password_hash = ? WHERE email = 'admin@cashkit.vn'`).run(
-        hashPassword(envAdminPassword)
-      );
+    const adminRow = db
+      .prepare(`SELECT id, email, token_version FROM users WHERE role = 'admin' ORDER BY id ASC LIMIT 1`)
+      .get() as { id: number; email: string; token_version: number } | undefined;
+
+    if (adminRow) {
+      if (adminRow.email.toLowerCase() !== ownerAdminEmail) {
+        db.prepare(
+          `UPDATE users
+           SET email = ?, canonical_email = ?, email_verified = 1, token_version = COALESCE(token_version, 1) + 1
+           WHERE id = ?`
+        ).run(ownerAdminEmail, canonicalizeEmail(ownerAdminEmail), adminRow.id);
+      } else {
+        db.prepare(`UPDATE users SET canonical_email = ?, email_verified = 1 WHERE id = ?`).run(
+          canonicalizeEmail(ownerAdminEmail),
+          adminRow.id
+        );
+      }
+      if (envAdminPassword && envAdminPassword.length >= 8 && envAdminPassword.length <= 128) {
+        db.prepare(`UPDATE users SET password_hash = ? WHERE id = ?`).run(
+          hashPassword(envAdminPassword),
+          adminRow.id
+        );
+      }
     }
     return;
   }
 
+  // Fresh database bootstrap — NEVER fallback to a static default password!
   const now = Date.now();
-  const adminHash = hashPassword(envAdminPassword || 'Admin@123456');
-  const sellerHash = hashPassword('Seller@123456');
+  const initialAdminPw =
+    envAdminPassword && envAdminPassword.length >= 8 && envAdminPassword.length <= 128
+      ? envAdminPassword
+      : `${crypto.randomBytes(18).toString('base64url')}9aA!`;
+
+  const adminHash = hashPassword(initialAdminPw);
 
   const adminInsert = db
     .prepare(
-      `INSERT INTO users (email, password_hash, name, handle, role, plan, ref_code, referral_clicks, bank_bin, bank_account_no, bank_account_name, created_at)
-       VALUES (?, ?, ?, ?, 'admin', 'lifetime', 'CASHKIT', 148, '970415', '100889091429', 'TRAN THANH CONG', ?)`
+      `INSERT INTO users
+       (email, canonical_email, password_hash, name, handle, role, plan, ref_code, referral_clicks, bank_bin, bank_account_no, bank_account_name, email_verified, token_version, created_at)
+       VALUES (?, ?, ?, ?, ?, 'admin', 'lifetime', 'CASHKIT', 0, '970415', '100889091429', 'TRAN THANH CONG', 1, 1, ?)`
     )
-    .run('admin@cashkit.vn', adminHash, 'Trần Thành Công', 'cashkit', now - 14 * 86400000);
+    .run(ownerAdminEmail, canonicalizeEmail(ownerAdminEmail), adminHash, 'Trần Thành Công', 'cashkit', now);
   const adminId = Number(adminInsert.lastInsertRowid);
-
-  const sellerInsert = db
-    .prepare(
-      `INSERT INTO users (email, password_hash, name, handle, role, plan, ref_code, referred_by_user_id, referral_clicks, bank_bin, bank_account_no, bank_account_name, created_at)
-       VALUES (?, ?, ?, ?, 'user', 'free', 'MINHSHOP', ?, 24, '970436', '1029384756', 'TRAN GIA MINH', ?)`
-    )
-    .run('seller@cashkit.vn', sellerHash, 'Minh Seller Demo', 'minhshop', adminId, now - 5 * 86400000);
-  const sellerId = Number(sellerInsert.lastInsertRowid);
 
   // Launch Coupons
   db.prepare(
     `INSERT INTO coupons (code, discount_pct, max_uses, used_count, active, created_at)
-     VALUES ('LAUNCH50', 50, 500, 18, 1, ?), ('KTOL30', 30, 1000, 7, 1, ?)`
+     VALUES ('LAUNCH50', 50, 500, 0, 1, ?), ('KTOL30', 30, 1000, 0, 1, ?)`
   ).run(now, now);
 
   // Flagship Owner Bio-Store (/u/cashkit)
@@ -388,18 +509,8 @@ function seedInitialData(db: DatabaseSync): void {
      'Tổng hợp bộ công cụ, Prompt AI và bảng tính lợi nhuận giúp anh em bán hàng Shopee/TikTok & kiếm tiền sản phẩm số tự động 24/7. Cần hỗ trợ cứ nhắn trực tiếp Facebook bên dưới!',
      '⚡', 'emerald', 'Nhận miễn phí Checklist 30 Ngày Xây Hệ Thống Bán Sản Phẩm Số',
      '', 'https://www.facebook.com/thaihoang30', '', '',
-     '970415', '100889091429', 'TRAN THANH CONG', 1284, ?)`
+     '970415', '100889091429', 'TRAN THANH CONG', 0, ?)`
   ).run(adminId, now);
-
-  // Seller Demo Bio-Store (/u/minhshop)
-  db.prepare(
-    `INSERT INTO store_profiles
-     (user_id, handle, display_name, headline, bio, avatar_emoji, theme, cta_text, bank_bin, bank_account_no, bank_account_name, views_count, updated_at)
-     VALUES (?, 'minhshop', 'Minh Gear & Decor', 'Deal Công Nghệ & Setup Góc Làm Việc',
-     'Săn deal chính hãng Shopee Mall & bộ preset màu ảnh cho creator.',
-     '🎧', 'midnight', 'Nhận mã giảm giá bí mật hàng tuần qua Zalo',
-     '970436', '1029384756', 'TRAN GIA MINH', 312, ?)`
-  ).run(sellerId, now);
 
   // Flagship Digital Products (Real Downloadable Packages Served Securely After Payment!)
   db.prepare(
@@ -411,19 +522,19 @@ function seedInitialData(db: DatabaseSync): void {
       'BEST SELLER', '🔥', 149000, 399000,
       'internal://prompts-masterbook',
       'Cảm ơn bạn đã ủng hộ! Bấm nút bên trên để tải ngay file kho Prompt & Kịch bản (mở trực tiếp bằng trình duyệt Chrome/Safari trên máy tính hoặc điện thoại, dùng offline trọn đời).',
-      47, 1, 1, ?),
+      0, 1, 1, ?),
      (?, 'Bảng Tính Giá Vốn, Phí Sàn & Lợi Nhuận Shopee/TikTok + Xuất Excel', 'Tự động tính phí cố định, phí thanh toán, hoàn đơn & ROAS hòa vốn',
       'Không còn bán ngàn đơn vẫn lỗ! Nhập giá nhập & giá bán -> công cụ tự tính lợi nhuận ròng, giá bán tối thiểu để lãi 25%, ngưỡng chạy Ads tối đa và xuất file báo cáo Excel (.CSV) trong 1 click.',
       'TIẾT KIỆM 10H/TUẦN', '📊', 99000, 249000,
       'internal://shopee-profit-toolkit',
       'Bấm nút tải về máy rồi mở trực tiếp bằng trình duyệt để sử dụng offline vĩnh viễn và xuất bảng Excel (.CSV) cho từng mã hàng của shop bạn.',
-      63, 1, 2, ?),
+      0, 1, 2, ?),
      (?, 'Checklist 30 Ngày Xây Hệ Thống Bán Sản Phẩm Số (Miễn Phí)', 'Quà tặng cộng đồng — tải ngay không cần chuyển khoản',
       'Lộ trình thực hành 30 ngày chi tiết từ chọn ngách, tạo sản phẩm số đầu tiên đến kéo khách tự nhiên và thu tiền tự động qua VietQR.',
       'MIỄN PHÍ 0Đ', '🎁', 0, 199000,
       'internal://checklist-30-ngay-mmo',
       'Tặng bạn bộ Checklist 30 ngày tương tác (tự lưu tiến độ khi bạn tích từng bước). Chúc bạn sớm ra đơn đầu tiên!',
-      215, 1, 3, ?)`
+      0, 1, 3, ?)`
   ).run(adminId, now, adminId, now, adminId, now);
 
   // Flagship Tracked Affiliate Links
@@ -431,74 +542,8 @@ function seedInitialData(db: DatabaseSync): void {
     `INSERT INTO short_links
      (user_id, code, title, target_url, badge, price_label, clicks_count, unique_clicks_count, active, sort_order, created_at)
      VALUES
-     (?, 'den-livestream-pro', 'Đèn Softbox Livestream 150W Chuẩn Studio (Shopee Mall)', 'https://shopee.vn/search?keyword=den+softbox+livestream+150w', 'DEAL -40%', '890.000đ', 384, 291, 1, 1, ?),
-     (?, 'mic-thu-am-kol', 'Micro Cài Áo Không Dây Lọc Ồn AI Cho TikToker', 'https://shopee.vn/search?keyword=micro+khong+day+cai+ao', 'HOT AFFILIATE', '450.000đ', 219, 178, 1, 2, ?),
-     (?, 'sepay-vietqr', 'Đăng Ký SePay — Nhận Biến Động Số Dư VietQR Tự Động Miễn Phí', 'https://sepay.vn', 'KHUYÊN DÙNG', 'Free Tier', 512, 405, 1, 3, ?)`
+     (?, 'den-livestream-pro', 'Đèn Softbox Livestream 150W Chuẩn Studio (Shopee Mall)', 'https://shopee.vn/search?keyword=den+softbox+livestream+150w', 'DEAL -40%', '890.000đ', 0, 0, 1, 1, ?),
+     (?, 'mic-thu-am-kol', 'Micro Cài Áo Không Dây Lọc Ồn AI Cho TikToker', 'https://shopee.vn/search?keyword=micro+khong+day+cai+ao', 'HOT AFFILIATE', '450.000đ', 0, 0, 1, 2, ?),
+     (?, 'sepay-vietqr', 'Đăng Ký SePay — Nhận Biến Động Số Dư VietQR Tự Động Miễn Phí', 'https://sepay.vn', 'KHUYÊN DÙNG', 'Free Tier', 0, 0, 1, 3, ?)`
   ).run(adminId, now, adminId, now, adminId, now);
-
-  // Seller Demo 1 Digital Product (at Free limit of 1 product to demonstrate paywall on 2nd!)
-  db.prepare(
-    `INSERT INTO store_products
-     (user_id, title, subtitle, description, badge, cover_emoji, price_vnd, compare_price_vnd, delivery_url, delivery_note, sales_count, active, sort_order, created_at)
-     VALUES
-     (?, 'Bộ 30 Preset Lightroom Chụp Ảnh Sản Phẩm Sáng Đẹp', 'Kéo sáng trong trẻo trong 1 click trên điện thoại',
-      'Dành cho chủ shop tự chụp ảnh sản phẩm tại nhà bằng iPhone/Android.',
-      'MỚI', '📸', 79000, 199000,
-      'https://drive.google.com/drive/folders/demo-minhshop-presets',
-      'Tải toàn bộ file .DNG và xem video hướng dẫn import trong thư mục.',
-      12, 1, 1, ?)`
-  ).run(sellerId, now);
-
-  // Sample Public Invoice (/pay/INV-DEMO-01)
-  const demoItems = JSON.stringify([
-    { name: 'Thiết kế Bộ Ảnh Sản Phẩm Shopee Chuẩn SEO (20 ảnh)', qty: 1, unitPrice: 1200000 },
-    { name: 'Thiết lập Gian Hàng Bio-Store + Gắn VietQR Tự Động', qty: 1, unitPrice: 800000 },
-    { name: 'Gói 10 Kịch Bản TikTok Shop Chuyển Đổi Cao', qty: 1, unitPrice: 500000 },
-  ]);
-  db.prepare(
-    `INSERT INTO invoices
-     (user_id, slug, payment_code, invoice_number, title, client_name, client_email, client_phone, items_json, discount_pct, tax_pct, subtotal_vnd, total_vnd, bank_bin, bank_account_no, bank_account_name, notes, due_date, status, created_at)
-     VALUES
-     (?, 'INV-DEMO-01', 'CKIDEMO2026', 'HD-2026-001', 'Báo Giá Gói Tăng Trưởng Gian Hàng Shopee & TikTok',
-      'Công Ty TNHH Thương Mại An Phát', 'anphat.store@gmail.com', '0912 345 678',
-      ?, 10, 0, 2500000, 2250000, '970415', '100889091429', 'TRAN THANH CONG',
-      'Vui lòng quét mã VietQR hoặc giữ nguyên nội dung chuyển khoản SEVQR CKIDEMO2026 để hệ thống xác nhận tự động trong 30 giây.',
-      '2026-12-30', 'unpaid', ?)`
-  ).run(adminId, demoItems, now - 86400000);
-
-  // 2 Sample Invoices for Free Seller (so creating a 3rd succeeds and 4th hits paywall cleanly)
-  const sellerItems1 = JSON.stringify([
-    { name: 'Quay & Dựng 5 Video Review TikTok', qty: 1, unitPrice: 1500000 },
-  ]);
-  const sellerItems2 = JSON.stringify([
-    { name: 'Chụp Bộ Lookbook 15 Ảnh Sản Phẩm', qty: 1, unitPrice: 950000 },
-  ]);
-  db.prepare(
-    `INSERT INTO invoices
-     (user_id, slug, payment_code, invoice_number, title, client_name, client_email, client_phone, items_json, discount_pct, tax_pct, subtotal_vnd, total_vnd, bank_bin, bank_account_no, bank_account_name, notes, due_date, status, paid_at, created_at)
-     VALUES
-     (?, 'INV-MINH-01', 'CKIMINH001', 'BG-001', 'Dịch Vụ Quay Video TikTok Shop',
-      'Shop Thời Trang Luna', 'luna@shop.vn', '0909 111 222', ?, 0, 0, 1500000, 1500000,
-      '970436', '1029384756', 'TRAN GIA MINH', 'Thanh toán đợt 1 (100%).', '2026-12-25', 'paid', ?, ?),
-     (?, 'INV-MINH-02', 'CKIMINH002', 'BG-002', 'Gói Chụp Ảnh Sản Phẩm Mới',
-      'Mỹ Phẩm Hera Beauty', 'hera@beauty.vn', '0908 333 444', ?, 0, 0, 950000, 950000,
-      '970436', '1029384756', 'TRAN GIA MINH', 'Chuyển khoản trước khi giao ảnh gốc 4K.', '2026-12-28', 'unpaid', NULL, ?)`
-  ).run(sellerId, sellerItems1, now - 2 * 86400000, now - 3 * 86400000, sellerId, sellerItems2, now - 86400000);
-
-  // Sample Leads & Paid Historical Orders so Admin Dashboard starts rich and realistic
-  db.prepare(
-    `INSERT INTO store_leads (store_user_id, name, contact, note, source, created_at)
-     VALUES
-     (?, 'Lê Hoàng Nam', '0934 555 888 (Zalo)', 'Quan tâm gói Lifetime và file tính giá vốn Shopee', 'bio_store', ?),
-     (?, 'Phạm Thu Hà', 'thuha.ecom@gmail.com', 'Muốn đăng ký làm Affiliate giới thiệu cho nhóm 5k seller', 'bio_store', ?)`
-  ).run(adminId, now - 3600000 * 5, adminId, now - 3600000 * 18);
-
-  // Seed one historical paid SaaS order + commission so Admin & Affiliate stats look authentic
-  const histOrder = db
-    .prepare(
-      `INSERT INTO saas_orders (order_code, user_id, plan_target, base_amount_vnd, discount_vnd, final_amount_vnd, coupon_code, payment_method, status, webhook_ref, paid_at, created_at)
-       VALUES ('CKPSEED001', ?, 'lifetime', 499000, 249500, 249500, 'LAUNCH50', 'vietqr', 'paid', 'SEPAY-INIT-001', ?, ?)`
-    )
-    .run(adminId, now - 4 * 86400000, now - 4 * 86400000);
-  void histOrder;
 }

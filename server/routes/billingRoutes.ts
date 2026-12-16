@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import type { DatabaseSync } from 'node:sqlite';
 import {
+  isPaidPlan,
   requireAuth,
   timingSafeStringEqual,
   toSafeUser,
@@ -8,7 +9,7 @@ import {
   type UserRow,
 } from '../auth.ts';
 import { getSetting, getSettingsMap } from '../db.ts';
-import { asString, createRateLimiter, getClientIp } from '../security.ts';
+import { asString, createRateLimiter, getClientIp, isDemoMode } from '../security.ts';
 import { buildVietQrUrl, formatTransferMemoForBank, generateCode, getBankByBin } from '../vietqr.ts';
 
 interface CouponRow {
@@ -167,24 +168,58 @@ export function settleSaasOrder(
         );
       }
 
-      // Idempotent 35% (configurable) affiliate commission with anti-self-referral guards
+      if (order.final_amount_vnd > 0) {
+        db.prepare('UPDATE users SET email_verified = 1 WHERE id = ?').run(user.id);
+      }
+
+      // Idempotent 35% (configurable) affiliate commission with anti-self-referral & partner eligibility guards
       if (user.referred_by_user_id && user.referred_by_user_id !== user.id && order.final_amount_vnd > 0) {
         const referrer = db
-          .prepare('SELECT id, registered_ip_hash, bank_account_no FROM users WHERE id = ?')
+          .prepare(
+            `SELECT id, role, plan, plan_expires_at, email_verified, canonical_email,
+                    registered_ip_hash, registered_subnet_hash, device_id_hash, bank_account_no
+             FROM users WHERE id = ?`
+          )
           .get(user.referred_by_user_id) as
-          | { id: number; registered_ip_hash: string; bank_account_no: string }
+          | {
+              id: number;
+              role: 'user' | 'admin';
+              plan: 'free' | 'pro' | 'lifetime';
+              plan_expires_at: number | null;
+              email_verified: number;
+              canonical_email: string;
+              registered_ip_hash: string;
+              registered_subnet_hash: string;
+              device_id_hash: string;
+              bank_account_no: string;
+            }
           | undefined;
 
+        const eligiblePartner = Boolean(
+          referrer && (isPaidPlan(referrer) || referrer.email_verified === 1)
+        );
+        const sameCanonical =
+          Boolean(referrer?.canonical_email) &&
+          Boolean(user.canonical_email) &&
+          referrer!.canonical_email === user.canonical_email;
         const sameIp =
           Boolean(referrer?.registered_ip_hash) &&
           Boolean(user.registered_ip_hash) &&
           referrer!.registered_ip_hash === user.registered_ip_hash;
+        const sameSubnet =
+          Boolean(referrer?.registered_subnet_hash) &&
+          Boolean(user.registered_subnet_hash) &&
+          referrer!.registered_subnet_hash === user.registered_subnet_hash;
+        const sameDevice =
+          Boolean(referrer?.device_id_hash) &&
+          Boolean(user.device_id_hash) &&
+          referrer!.device_id_hash === user.device_id_hash;
         const sameBank =
           Boolean(referrer?.bank_account_no?.trim()) &&
           Boolean(user.bank_account_no?.trim()) &&
           referrer!.bank_account_no.trim() === user.bank_account_no.trim();
 
-        if (referrer && !sameIp && !sameBank) {
+        if (eligiblePartner && !sameCanonical && !sameIp && !sameSubnet && !sameDevice && !sameBank) {
           const pct = Math.max(
             0,
             Math.min(80, Number(getSetting(db, 'affiliate_commission_pct', '35')) || 35)
@@ -373,7 +408,7 @@ export function createBillingRouter(db: DatabaseSync): Router {
         accountNo: s.bank_account_no || '',
         accountName: s.bank_account_name || '',
       },
-      demoMode: process.env.DEMO_MODE !== 'false',
+      demoMode: isDemoMode(),
     });
   });
 
@@ -538,9 +573,9 @@ export function createBillingRouter(db: DatabaseSync): Router {
     res.json({ order, user: toSafeUser(freshUser) });
   });
 
-  // Safe local/demo simulator for instant checkout preview (disabled when DEMO_MODE=false)
+  // Safe local/demo simulator for instant checkout preview (disabled unless DEMO_MODE=true)
   router.post('/billing/demo-pay/:orderCode', requireAuth, (req: AuthedRequest, res) => {
-    if (process.env.DEMO_MODE === 'false') {
+    if (!isDemoMode()) {
       res.status(403).json({ error: 'Demo payment simulation is disabled in production.' });
       return;
     }
