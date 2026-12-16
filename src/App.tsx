@@ -13,6 +13,7 @@ import { StoreBuilderPage } from './pages/StoreBuilderPage';
 import { PublicStorePage } from './pages/PublicStorePage';
 import { CopywriterPage } from './pages/CopywriterPage';
 import { AffiliatePage } from './pages/AffiliatePage';
+import { ShopeeShieldPage } from './pages/ShopeeShieldPage';
 import { PlaybookPage } from './pages/PlaybookPage';
 import { AdminPage } from './pages/AdminPage';
 
@@ -54,6 +55,14 @@ export function App() {
             element={
               <ProtectedWorkspace>
                 <StudioPage />
+              </ProtectedWorkspace>
+            }
+          />
+          <Route
+            path="/app/shield"
+            element={
+              <ProtectedWorkspace>
+                <ShopeeShieldPage />
               </ProtectedWorkspace>
             }
           />

@@ -9,6 +9,7 @@ import {
   FileText,
   Image as ImageIcon,
   MousePointerClick,
+  ShieldAlert,
   Sparkles,
   Store,
   Users,
@@ -139,8 +140,15 @@ export function OverviewPage() {
       </div>
 
       {/* Quick Launch Tools Grid */}
-      <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
+      <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-5">
         {[
+          {
+            to: '/app/shield',
+            icon: ShieldAlert,
+            accent: 'text-rose-400 bg-rose-500/15',
+            title: 'Chống Bom & Tráo Shopee',
+            desc: 'Cảnh báo đơn bom/tráo hàng trên banhang.shopee.vn & App Seller, quay video bằng chứng có dấu giờ.',
+          },
           {
             to: '/app/studio',
             icon: ImageIcon,

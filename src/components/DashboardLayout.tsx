@@ -11,6 +11,7 @@ import {
   LogOut,
   Menu,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Store,
   Users,
@@ -34,6 +35,7 @@ export function DashboardLayout({ children }: { children: React.ReactNode }) {
     badge?: string;
   }> = [
     { path: '/app', label: t.navOverview, icon: LayoutDashboard },
+    { path: '/app/shield', label: t.navShield, icon: ShieldCheck, badge: 'NEW' },
     { path: '/app/studio', label: t.navStudio, icon: ImageIcon, badge: 'HOT' },
     { path: '/app/store', label: t.navStore, icon: Store },
     { path: '/app/invoices', label: t.navInvoices, icon: FileText },

@@ -10,6 +10,7 @@ import { createInvoiceRouter } from './routes/invoiceRoutes.ts';
 import { createStoreRouter, createRedirectHandler } from './routes/storeRoutes.ts';
 import { createCopyAndStudioRouter } from './routes/copyRoutes.ts';
 import { createAffiliateRouter } from './routes/affiliateRoutes.ts';
+import { createShieldRouter } from './routes/shieldRoutes.ts';
 import { createAdminRouter } from './routes/adminRoutes.ts';
 
 function escapeHtml(input: string): string {
@@ -61,6 +62,7 @@ export function createApp(db: DatabaseSync): express.Express {
   app.use('/api', createStoreRouter(db));
   app.use('/api', createCopyAndStudioRouter(db));
   app.use('/api', createAffiliateRouter(db));
+  app.use('/api', createShieldRouter(db));
   app.use('/api/admin', createAdminRouter(db));
 
   // Public Short Link Click Tracker & 302 Redirect

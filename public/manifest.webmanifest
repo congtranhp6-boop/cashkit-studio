@@ -1,0 +1,17 @@
+{
+  "name": "CashKit Studio — Lá Chắn Chống Bom & Tráo Hàng Shopee",
+  "short_name": "CashKit Shield",
+  "description": "Cảnh báo đơn bom hàng, tráo hàng Shopee tự động 24/7, quay video bằng chứng đóng gói và quản trị doanh thu Seller.",
+  "start_url": "/app/shield",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#020617",
+  "theme_color": "#10b981",
+  "icons": [
+    {
+      "src": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 192 192'%3E%3Crect width='192' height='192' rx='44' fill='%23090d16'/%3E%3Cpath d='M96 28L152 52V98C152 132 128 158 96 168C64 158 40 132 40 98V52L96 28Z' fill='%2310b981' fill-opacity='0.18' stroke='%2310b981' stroke-width='10'/%3E%3Cpath d='M74 96L90 112L122 76' stroke='%23f59e0b' stroke-width='12' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3C/svg%3E",
+      "sizes": "192x192",
+      "type": "image/svg+xml"
+    }
+  ]
+}

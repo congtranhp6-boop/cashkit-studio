@@ -952,4 +952,210 @@ describe('CashKit Studio End-to-End API, Paywall, Webhook, Affiliate & Round-2 S
     assert.equal(paid2KZip.buf[0], 0x50);
     assert.equal(paid2KZip.buf[1], 0x4b);
   });
+
+  it('21. Shopee Shield blacklist CRUD, encrypted/masked phone privacy & 1-vote-per-user anti-poisoning', async () => {
+    const add1 = await api('/api/shield/blacklist', {
+      method: 'POST',
+      token: newUserToken,
+      body: {
+        buyerUsername: '@scammer_swap_99',
+        recipientName: 'Nguyễn Văn Tráo',
+        phone: '0933444578',
+        province: 'Hà Nội',
+        orderSn: '261216SWAP0001',
+        category: 'trao_hang',
+        evidenceNote: 'Đổi cục gạch trả về hộp rỗng',
+        shareCommunity: true,
+      },
+    });
+    assert.equal(add1.status, 201);
+
+    // Same user reporting exact same target again -> updates in place (200), never inflates votes
+    const addDup = await api('/api/shield/blacklist', {
+      method: 'POST',
+      token: newUserToken,
+      body: {
+        buyerUsername: '@scammer_swap_99',
+        recipientName: 'Nguyễn Văn Tráo',
+        phone: '0933444578',
+        category: 'trao_hang',
+        evidenceNote: 'Cập nhật bằng chứng video',
+        shareCommunity: true,
+      },
+    });
+    assert.equal(addDup.status, 200);
+    assert.equal(addDup.json.updated, true);
+
+    // Another seller (userAToken) scans by username -> sees community high risk WITHOUT leaking raw phone '0933444578'
+    const scanOther = await api('/api/shield/scan', {
+      method: 'POST',
+      token: userAToken,
+      body: { buyerUsername: 'scammer_swap_99' },
+    });
+    assert.equal(scanOther.status, 200);
+    const resList = scanOther.json.results as Array<Record<string, unknown>>;
+    assert.equal(resList.length, 1);
+    assert.equal(resList[0].riskLevel, 'high');
+    assert.equal(resList[0].matchedReports, 1, 'Duplicate self-reports MUST NOT inflate community report count');
+    assert.equal(
+      scanOther.text.includes('0933444578'),
+      false,
+      'Community scan MUST NEVER leak raw phone number of another shop report'
+    );
+  });
+
+  it('22. Shopee Shield matches masked phone ******78 + recipient name & parses raw banhang.shopee.vn multi-order dump', async () => {
+    // Even with a brand-new burner username and Shopee masked phone ******78, name+tail2+province catches the swapper!
+    const maskedScan = await api('/api/shield/scan', {
+      method: 'POST',
+      token: userAToken,
+      body: {
+        orderSn: '261216MASK7890',
+        buyerUsername: 'fresh_burner_2026',
+        recipientName: 'Nguyễn Văn Tráo',
+        phone: '******78',
+        province: 'Hà Nội',
+        codAmountVnd: 1600000,
+      },
+    });
+    assert.equal(maskedScan.status, 200);
+    const maskedRes = (maskedScan.json.results as Array<Record<string, unknown>>)[0];
+    assert.equal(maskedRes.riskLevel, 'high');
+    assert.ok(Number(maskedRes.riskScore) >= 70);
+
+    // Multi-order raw copy-paste from banhang.shopee.vn
+    const bulkDump = `
+Mã đơn: 261216ABCDEF12
+Người mua: @user839201948
+SĐT: ******99
+Địa chỉ: Ngã ba khu công nghiệp không số nhà, gọi điện ra lấy
+Thanh toán COD: 1.800.000đ
+
+Mã đơn: 261216XYZ99988
+Người mua: @khach_uy_tin
+SĐT: 0912345611
+Địa chỉ: Số 12 Phố Huế, Hà Nội
+Thanh toán COD: 199.000đ
+`;
+    const bulkScan = await api('/api/shield/scan', {
+      method: 'POST',
+      token: newUserToken,
+      body: { rawText: bulkDump },
+    });
+    assert.equal(bulkScan.status, 200);
+    const bulkResults = bulkScan.json.results as Array<Record<string, unknown>>;
+    assert.equal(bulkResults.length, 2);
+    assert.equal(bulkResults[0].orderSn, '261216ABCDEF12');
+    assert.ok(Number(bulkResults[0].riskScore) >= 50, 'Burner + vague address + high COD should score risky');
+    assert.equal(bulkResults[1].orderSn, '261216XYZ99988');
+    assert.equal(bulkResults[1].riskLevel, 'low');
+  });
+
+  it('23. Enforces Pro gate on Extension/MacroDroid, scoped X-Shield-Token, banhang.shopee.vn CORS & mobile auto-ingest + live poll', async () => {
+    // Free user blocked from Pro automation downloads & endpoints (402)
+    const freeExt = await api('/api/shield/integrations/chrome-extension.zip', { token: userAToken });
+    assert.equal(freeExt.status, 402);
+    const freeMacro = await api('/api/shield/integrations/macrodroid.macro', { token: userAToken });
+    assert.equal(freeMacro.status, 402);
+    const freeBatch = await api('/api/shield/scan-batch', {
+      method: 'POST',
+      token: userAToken,
+      body: { orders: [{ orderSn: '261216FREE0001' }] },
+    });
+    assert.equal(freeBatch.status, 402);
+    const freeMob = await api('/api/shield/ingest/mobile', {
+      method: 'POST',
+      token: userAToken,
+      body: { title: 'Đơn hàng mới', text: '261216FREE0001' },
+    });
+    assert.equal(freeMob.status, 402);
+
+    // CORS preflight for banhang.shopee.vn extension (no Allow-Credentials!)
+    const preflight = await api('/api/shield/scan-batch', {
+      method: 'OPTIONS',
+      headers: { Origin: 'https://banhang.shopee.vn' },
+    });
+    assert.equal(preflight.status, 204);
+    assert.equal(preflight.headers.get('access-control-allow-origin'), 'https://banhang.shopee.vn');
+    assert.equal(preflight.headers.get('access-control-allow-credentials'), null);
+
+    // Paid user rotates scoped X-Shield-Token & downloads real Extension .ZIP + MacroDroid .macro
+    const rot = await api('/api/shield/token/rotate', { method: 'POST', token: newUserToken });
+    assert.equal(rot.status, 200);
+    const shieldToken = String(rot.json.shieldToken);
+    assert.ok(shieldToken.startsWith('cks_sh_'));
+
+    const extZip = await api('/api/shield/integrations/chrome-extension.zip', { token: newUserToken });
+    assert.equal(extZip.status, 200);
+    assert.equal(extZip.headers.get('content-type'), 'application/zip');
+    assert.equal(extZip.buf[0], 0x50);
+    assert.equal(extZip.buf[1], 0x4b);
+
+    const macroRes = await api('/api/shield/integrations/macrodroid.macro', { token: newUserToken });
+    assert.equal(macroRes.status, 200);
+    assert.ok(macroRes.text.includes('com.shopee.vn.seller'));
+    assert.ok(macroRes.text.includes('/api/shield/ingest/mobile'));
+
+    // Extension calls scan-batch using ONLY X-Shield-Token (no session cookie or JWT!)
+    const extBatch = await api('/api/shield/scan-batch', {
+      method: 'POST',
+      headers: {
+        Origin: 'https://banhang.shopee.vn',
+        'X-Shield-Token': shieldToken,
+      },
+      body: {
+        orders: [{ orderSn: '261216EXT77777', buyerUsername: 'scammer_swap_99', codAmountVnd: 990000 }],
+      },
+    });
+    assert.equal(extBatch.status, 200);
+    assert.equal(
+      (extBatch.json.results as Array<Record<string, unknown>>)[0].riskLevel,
+      'high'
+    );
+
+    // Android Shopee Seller Center App forwards live push notification to /api/shield/ingest/mobile
+    const mobilePush = await api('/api/shield/ingest/mobile', {
+      method: 'POST',
+      headers: { 'X-Shield-Token': shieldToken },
+      body: {
+        app: 'com.shopee.vn.seller',
+        title: 'Bạn có đơn hàng mới trên Shopee!',
+        text: 'Đơn hàng 261216SWAP8888 từ @scammer_swap_99 · Thanh toán COD 1.850.000đ',
+      },
+    });
+    assert.equal(mobilePush.status, 200);
+    assert.equal(mobilePush.json.highestRiskLevel, 'high');
+    assert.ok(String(mobilePush.json.summaryBanner).includes('261216SWAP8888'));
+
+    // CashKit Web/PWA Live Radar polling receives the mobile alert!
+    const poll = await api('/api/shield/alerts/poll?sinceId=0', { token: newUserToken });
+    assert.equal(poll.status, 200);
+    const alerts = poll.json.alerts as Array<Record<string, unknown>>;
+    assert.ok(
+      alerts.some((a) => a.order_sn === '261216SWAP8888' && a.source === 'mobile_app'),
+      'Live Radar poll MUST include the ingested mobile Shopee Seller Center alert'
+    );
+  });
+
+  it('24. Validates SSRF-safe Telegram settings & blacklist deletion 404', async () => {
+    const badToken = await api('/api/shield/settings', {
+      method: 'PUT',
+      token: newUserToken,
+      body: { telegram_bot_token: 'http://169.254.169.254/latest/meta-data' },
+    });
+    assert.equal(badToken.status, 400);
+
+    const badChat = await api('/api/shield/settings', {
+      method: 'PUT',
+      token: newUserToken,
+      body: { telegram_chat_id: 'not-a-numeric-chat-id' },
+    });
+    assert.equal(badChat.status, 400);
+
+    const delMissing = await api('/api/shield/blacklist/999999', {
+      method: 'DELETE',
+      token: newUserToken,
+    });
+    assert.equal(delMissing.status, 404);
+  });
 });

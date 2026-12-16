@@ -74,8 +74,8 @@ export function LandingPage() {
             <Link to="/u/cashkit" className="text-emerald-400 hover:text-emerald-300">
               Bio-Store Mẫu
             </Link>
-            <Link to="/pay/INV-DEMO-01" className="text-amber-300 hover:text-amber-200">
-              Hóa Đơn VietQR Mẫu
+            <Link to={user ? '/app/shield' : '/auth?mode=register'} className="text-rose-300 hover:text-rose-200">
+              Chống Bom &amp; Tráo Shopee
             </Link>
           </nav>
 
@@ -145,10 +145,10 @@ export function LandingPage() {
               <ExternalLink className="h-3.5 w-3.5 text-slate-400" />
             </Link>
             <Link
-              to="/pay/INV-DEMO-01"
-              className="inline-flex items-center gap-2 rounded-2xl border border-slate-700 bg-slate-900/90 px-6 py-4 text-sm font-bold text-white hover:border-amber-400/50 hover:bg-slate-800"
+              to={user ? '/app/shield' : '/auth?mode=register'}
+              className="inline-flex items-center gap-2 rounded-2xl border border-rose-500/40 bg-rose-500/10 px-6 py-4 text-sm font-bold text-rose-200 hover:border-rose-400 hover:bg-rose-500/20"
             >
-              <FileText className="h-4 w-4 text-amber-400" /> {t.viewDemoInvoice}
+              <ShieldCheck className="h-4 w-4 text-rose-400" /> Lá Chắn Chống Bom &amp; Tráo Shopee
             </Link>
           </div>
 
@@ -177,40 +177,47 @@ export function LandingPage() {
         <div className="mx-auto max-w-7xl">
           <div className="text-center">
             <p className="text-xs font-bold uppercase tracking-widest text-emerald-400">
-              4 Cỗ Máy Tạo Tiền Tích Hợp Sẵn
+              5 Cỗ Máy Tạo Tiền &amp; Bảo Vệ Doanh Thu Tích Hợp Sẵn
             </p>
             <h2 className="mt-2 text-3xl font-black text-white sm:text-4xl">
-              Một Nền Tảng — Bốn Nguồn Thu Nhập Tự Động
+              Một Nền Tảng — Tăng Doanh Thu &amp; Chặn Thất Thoát Bom/Tráo Hàng
             </h2>
           </div>
 
           <div className="mt-12 grid grid-cols-1 gap-6 md:grid-cols-2">
             {[
               {
+                icon: ShieldCheck,
+                color: 'text-rose-400 bg-rose-500/15',
+                title: '1. Lá Chắn Chống Bom Hàng & Tráo Hàng Shopee (Web + App)',
+                desc: 'Tự động cảnh báo khách bom COD & tráo hàng ngay cả khi Shopee ẩn SĐT (******78). Tích hợp 1-click Extension cho banhang.shopee.vn, bắt thông báo App Shopee Seller Center, báo động Telegram và Trạm Quay Video Đóng Gói đóng dấu giờ thực.',
+                bullets: ['Extension Chrome/Cốc Cốc gắn cảnh báo trực tiếp lên banhang.shopee.vn', 'Liên kết App Shopee Seller Center (Android MacroDroid & iPhone Shortcut)', 'Trạm quay video bằng chứng đóng gói có giờ thực + in tem niêm phong'],
+              },
+              {
                 icon: Store,
                 color: 'text-emerald-400 bg-emerald-500/15',
-                title: '1. Bio-Store & Bán Sản Phẩm Số Giao Hàng Tự Động',
+                title: '2. Bio-Store & Bán Sản Phẩm Số Giao Hàng Tự Động',
                 desc: 'Tạo trang /u/ten-ban trong 2 phút để bán Ebook, Prompt AI, Template Excel/Notion, Source code. Khách quét VietQR -> SePay webhook tự mở khóa link tải tức thì 24/7. Kèm rút gọn link Affiliate (/r/...) đo click thật & thu Lead Zalo.',
                 bullets: ['Giao file số tự động sau chuyển khoản', 'Rút gọn link Shopee/TikTok đếm click unique', 'Thu thập khách hàng tiềm năng (Lead CRM)'],
               },
               {
                 icon: ImageIcon,
                 color: 'text-amber-400 bg-amber-500/15',
-                title: '2. Studio Xử Lý Ảnh Shopee / TikTok & Watermark Hàng Loạt',
+                title: '3. Studio Xử Lý Ảnh Shopee / TikTok & Watermark Hàng Loạt',
                 desc: 'Đóng khung Flash Sale, gắn nhãn Freeship, chèn nền studio 3D/mockup và đóng dấu watermark chéo chống đối thủ ăn cắp ảnh cho 50 ảnh cùng lúc, nén WebP siêu nhẹ và tải xuống 1 file .ZIP — chạy 100% trình duyệt không tốn 1 xu server.',
                 bullets: ['Chuẩn khung 1:1 Shopee, 9:16 TikTok, 16:9 HD', 'Watermark chéo toàn ảnh chống copy đối thủ', 'Xuất hàng loạt .ZIP & lưu Bộ Nhận Diện Brand'],
               },
               {
                 icon: FileText,
                 color: 'text-sky-400 bg-sky-500/15',
-                title: '3. Báo Giá & Hóa Đơn Thanh Toán Kèm Mã VietQR Sống',
+                title: '4. Báo Giá & Hóa Đơn Thanh Toán Kèm Mã VietQR Sống',
                 desc: 'Freelancer, Agency và Chủ Shop tạo hóa đơn chuyên nghiệp trong 30 giây, gửi link /pay/slug cho khách. Mã VietQR tự điền sẵn số tiền & nội dung chuyển khoản, hỗ trợ in PDF A4 chuẩn đẹp và đối soát tự động.',
                 bullets: ['Tự động tính VAT, chiết khấu & tổng tiền', 'Tạo mã VietQR Napas247 chuẩn mọi ngân hàng VN', 'In/Xuất PDF A4 sạch sẽ chỉ với 1 click'],
               },
               {
                 icon: Users,
                 color: 'text-purple-400 bg-purple-500/15',
-                title: '4. Viết Content Chốt Đơn + Hệ Thống Affiliate 35%',
+                title: '5. Viết Content Chốt Đơn + Hệ Thống Affiliate 35%',
                 desc: 'Công cụ viết mô tả chuẩn SEO Shopee, kịch bản TikTok 3 giây hook, Facebook Ads PAS/AIDA chạy miễn phí không cần API Key (và nâng cấp được Gemini AI). Kèm hệ thống tiếp thị liên kết tự tính hoa hồng 35% giúp đội ngũ CTV bán SaaS hộ bạn!',
                 bullets: ['4 bộ khung viết bài chốt đơn thực chiến', 'Link giới thiệu ?ref= tự chia hoa hồng 35%', 'Trang Admin quản trị doanh thu, Coupon & Webhook'],
               },

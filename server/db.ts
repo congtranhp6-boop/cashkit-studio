@@ -284,6 +284,63 @@ export function createDatabase(customPath?: string): DatabaseSync {
       expires_at INTEGER NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS shield_settings (
+      user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      shield_token_hash TEXT NOT NULL DEFAULT '',
+      shield_token_enc TEXT NOT NULL DEFAULT '',
+      shield_token_preview TEXT NOT NULL DEFAULT '',
+      shop_name TEXT NOT NULL DEFAULT '',
+      shopee_shop_id TEXT NOT NULL DEFAULT '',
+      telegram_bot_token_enc TEXT NOT NULL DEFAULT '',
+      telegram_chat_id TEXT NOT NULL DEFAULT '',
+      alert_threshold INTEGER NOT NULL DEFAULT 50,
+      auto_alert_telegram INTEGER NOT NULL DEFAULT 1,
+      updated_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS shield_blacklist (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      reporter_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      buyer_username TEXT NOT NULL DEFAULT '',
+      recipient_name TEXT NOT NULL DEFAULT '',
+      name_slug TEXT NOT NULL DEFAULT '',
+      phone_enc TEXT NOT NULL DEFAULT '',
+      phone_masked TEXT NOT NULL DEFAULT '',
+      phone_hash TEXT NOT NULL DEFAULT '',
+      phone_tail2 TEXT NOT NULL DEFAULT '',
+      phone_tail4 TEXT NOT NULL DEFAULT '',
+      province_slug TEXT NOT NULL DEFAULT '',
+      address_note TEXT NOT NULL DEFAULT '',
+      target_fingerprint TEXT NOT NULL,
+      category TEXT NOT NULL DEFAULT 'bom_hang',
+      severity TEXT NOT NULL DEFAULT 'high',
+      order_sn TEXT NOT NULL DEFAULT '',
+      evidence_note TEXT NOT NULL DEFAULT '',
+      share_community INTEGER NOT NULL DEFAULT 1,
+      trusted_vote INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      UNIQUE(reporter_user_id, target_fingerprint)
+    );
+
+    CREATE TABLE IF NOT EXISTS shield_scan_alerts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      source TEXT NOT NULL DEFAULT 'manual',
+      order_sn TEXT NOT NULL DEFAULT '',
+      buyer_username TEXT NOT NULL DEFAULT '',
+      recipient_name TEXT NOT NULL DEFAULT '',
+      phone_masked TEXT NOT NULL DEFAULT '',
+      address_snippet TEXT NOT NULL DEFAULT '',
+      cod_amount_vnd INTEGER NOT NULL DEFAULT 0,
+      risk_score INTEGER NOT NULL DEFAULT 0,
+      risk_level TEXT NOT NULL DEFAULT 'low',
+      reasons_json TEXT NOT NULL DEFAULT '[]',
+      actions_json TEXT NOT NULL DEFAULT '[]',
+      matched_reports INTEGER NOT NULL DEFAULT 0,
+      notified_telegram INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_saas_orders_user ON saas_orders(user_id);
     CREATE INDEX IF NOT EXISTS idx_saas_orders_code ON saas_orders(order_code);
     CREATE INDEX IF NOT EXISTS idx_invoices_user ON invoices(user_id);
@@ -293,6 +350,11 @@ export function createDatabase(customPath?: string): DatabaseSync {
     CREATE INDEX IF NOT EXISTS idx_link_clicks_link ON link_clicks(link_id, ip_hash);
     CREATE INDEX IF NOT EXISTS idx_copy_gen_user ON copy_generations(user_id, created_at);
     CREATE INDEX IF NOT EXISTS idx_revoked_tokens_exp ON revoked_tokens(expires_at);
+    CREATE INDEX IF NOT EXISTS idx_shield_bl_phone_hash ON shield_blacklist(phone_hash);
+    CREATE INDEX IF NOT EXISTS idx_shield_bl_username ON shield_blacklist(buyer_username);
+    CREATE INDEX IF NOT EXISTS idx_shield_bl_tail_name ON shield_blacklist(phone_tail2, name_slug);
+    CREATE INDEX IF NOT EXISTS idx_shield_alerts_user ON shield_scan_alerts(user_id, id);
+    CREATE INDEX IF NOT EXISTS idx_shield_settings_tok ON shield_settings(shield_token_hash);
   `);
 
   runMigrations(db);
