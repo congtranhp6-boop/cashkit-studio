@@ -1,0 +1,713 @@
+import crypto from 'node:crypto';
+import { Router } from 'express';
+import type { DatabaseSync } from 'node:sqlite';
+import { isPaidPlan, requireAuth, type AuthedRequest, type UserRow } from '../auth.ts';
+import { getSettingsMap } from '../db.ts';
+import { buildVietQrUrl, generateCode, getBankByBin } from '../vietqr.ts';
+import { getDigitalProductFile } from '../digitalProducts.ts';
+import { settleStoreOrder } from './billingRoutes.ts';
+
+function resolveDeliveryUrl(orderCode: string, rawUrl: string): string {
+  if (rawUrl.trim().toLowerCase().startsWith('internal://')) {
+    return `/api/public/store-orders/${encodeURIComponent(orderCode)}/download`;
+  }
+  return rawUrl;
+}
+
+const FREE_PRODUCT_LIMIT = 1;
+const FREE_LINK_LIMIT = 3;
+
+interface StoreProfileRow {
+  user_id: number;
+  handle: string;
+  display_name: string;
+  headline: string;
+  bio: string;
+  avatar_emoji: string;
+  theme: string;
+  cta_text: string;
+  social_tiktok: string;
+  social_facebook: string;
+  social_zalo: string;
+  social_website: string;
+  bank_bin: string;
+  bank_account_no: string;
+  bank_account_name: string;
+  views_count: number;
+  updated_at: number;
+}
+
+interface StoreProductRow {
+  id: number;
+  user_id: number;
+  title: string;
+  subtitle: string;
+  description: string;
+  badge: string;
+  cover_emoji: string;
+  price_vnd: number;
+  compare_price_vnd: number;
+  delivery_url: string;
+  delivery_note: string;
+  sales_count: number;
+  active: number;
+  sort_order: number;
+  created_at: number;
+}
+
+interface StoreOrderRow {
+  id: number;
+  order_code: string;
+  store_user_id: number;
+  product_id: number;
+  buyer_name: string;
+  buyer_contact: string;
+  amount_vnd: number;
+  status: 'pending' | 'paid';
+  payer_note: string;
+  paid_at: number | null;
+  created_at: number;
+}
+
+interface ShortLinkRow {
+  id: number;
+  user_id: number;
+  code: string;
+  title: string;
+  target_url: string;
+  badge: string;
+  price_label: string;
+  clicks_count: number;
+  unique_clicks_count: number;
+  active: number;
+  sort_order: number;
+  created_at: number;
+}
+
+function sanitizeSlug(raw: string): string {
+  return raw
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'd')
+    .toLowerCase()
+    .replace(/[^a-z0-9-]/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 32);
+}
+
+export function createStoreRouter(db: DatabaseSync): Router {
+  const router = Router();
+
+  // ---- Authenticated Seller Store Management ----
+  router.get('/store/dashboard', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.user!.id;
+    let profile = db
+      .prepare('SELECT * FROM store_profiles WHERE user_id = ?')
+      .get(uid) as unknown as StoreProfileRow | undefined;
+
+    if (!profile) {
+      const now = Date.now();
+      db.prepare(
+        `INSERT INTO store_profiles (user_id, handle, display_name, updated_at) VALUES (?, ?, ?, ?)`
+      ).run(uid, req.user!.handle, req.user!.name, now);
+      profile = db
+        .prepare('SELECT * FROM store_profiles WHERE user_id = ?')
+        .get(uid) as unknown as StoreProfileRow;
+    }
+
+    const products = db
+      .prepare('SELECT * FROM store_products WHERE user_id = ? ORDER BY sort_order ASC, created_at DESC')
+      .all(uid) as unknown as StoreProductRow[];
+
+    const links = db
+      .prepare('SELECT * FROM short_links WHERE user_id = ? ORDER BY sort_order ASC, created_at DESC')
+      .all(uid) as unknown as ShortLinkRow[];
+
+    const orders = db
+      .prepare(
+        `SELECT o.*, p.title as product_title
+         FROM store_orders o
+         LEFT JOIN store_products p ON p.id = o.product_id
+         WHERE o.store_user_id = ?
+         ORDER BY o.created_at DESC
+         LIMIT 50`
+      )
+      .all(uid);
+
+    const leads = db
+      .prepare('SELECT * FROM store_leads WHERE store_user_id = ? ORDER BY created_at DESC LIMIT 100')
+      .all(uid);
+
+    res.json({
+      profile,
+      products,
+      links,
+      orders,
+      leads,
+      limits: {
+        products: req.user!.isPaid ? null : FREE_PRODUCT_LIMIT,
+        links: req.user!.isPaid ? null : FREE_LINK_LIMIT,
+      },
+    });
+  });
+
+  router.put('/store/profile', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.user!.id;
+    const b = req.body as Partial<StoreProfileRow>;
+    const current = db
+      .prepare('SELECT * FROM store_profiles WHERE user_id = ?')
+      .get(uid) as unknown as StoreProfileRow;
+
+    let nextHandle = current.handle;
+    if (b.handle && b.handle.trim() && b.handle.trim().toLowerCase() !== current.handle) {
+      const clean = sanitizeSlug(b.handle).replace(/-/g, '');
+      if (clean.length < 3) {
+        res.status(400).json({ error: 'Đường dẫn gian hàng phải ít nhất 3 ký tự (a-z, 0-9).' });
+        return;
+      }
+      const conflict = db
+        .prepare('SELECT user_id FROM store_profiles WHERE handle = ? AND user_id != ?')
+        .get(clean, uid);
+      if (conflict) {
+        res.status(409).json({ error: 'Đường dẫn này đã có người dùng.' });
+        return;
+      }
+      nextHandle = clean;
+      db.prepare('UPDATE users SET handle = ? WHERE id = ?').run(clean, uid);
+    }
+
+    db.prepare(
+      `UPDATE store_profiles SET
+       handle = ?, display_name = ?, headline = ?, bio = ?, avatar_emoji = ?, theme = ?,
+       cta_text = ?, social_tiktok = ?, social_facebook = ?, social_zalo = ?, social_website = ?,
+       bank_bin = ?, bank_account_no = ?, bank_account_name = ?, updated_at = ?
+       WHERE user_id = ?`
+    ).run(
+      nextHandle,
+      (b.display_name ?? current.display_name).trim() || current.display_name,
+      (b.headline ?? current.headline).trim(),
+      (b.bio ?? current.bio).trim(),
+      (b.avatar_emoji ?? current.avatar_emoji).trim() || '🚀',
+      (b.theme ?? current.theme).trim() || 'emerald',
+      (b.cta_text ?? current.cta_text).trim(),
+      (b.social_tiktok ?? current.social_tiktok).trim(),
+      (b.social_facebook ?? current.social_facebook).trim(),
+      (b.social_zalo ?? current.social_zalo).trim(),
+      (b.social_website ?? current.social_website).trim(),
+      (b.bank_bin ?? current.bank_bin).trim() || '970422',
+      (b.bank_account_no ?? current.bank_account_no).trim(),
+      (b.bank_account_name ?? current.bank_account_name).trim().toUpperCase(),
+      Date.now(),
+      uid
+    );
+
+    const updated = db.prepare('SELECT * FROM store_profiles WHERE user_id = ?').get(uid);
+    res.json({ profile: updated });
+  });
+
+  router.post('/store/products', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.user!.id;
+    if (!req.user!.isPaid) {
+      const count = (
+        db.prepare('SELECT COUNT(*) as c FROM store_products WHERE user_id = ?').get(uid) as { c: number }
+      ).c;
+      if (count >= FREE_PRODUCT_LIMIT) {
+        res.status(402).json({
+          code: 'PLAN_LIMIT_REACHED',
+          error: `Gói Miễn Phí chỉ cho phép bán tối đa ${FREE_PRODUCT_LIMIT} sản phẩm số. Nâng cấp Pro/Lifetime để bán không giới hạn!`,
+        });
+        return;
+      }
+    }
+
+    const b = req.body as Partial<StoreProductRow>;
+    const title = (b.title || '').trim();
+    if (!title) {
+      res.status(400).json({ error: 'Vui lòng nhập tên sản phẩm số.' });
+      return;
+    }
+    const priceVnd = Math.max(0, Math.round(Number(b.price_vnd) || 0));
+    const compareVnd = Math.max(0, Math.round(Number(b.compare_price_vnd) || 0));
+
+    const ins = db
+      .prepare(
+        `INSERT INTO store_products
+         (user_id, title, subtitle, description, badge, cover_emoji, price_vnd, compare_price_vnd, delivery_url, delivery_note, active, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`
+      )
+      .run(
+        uid,
+        title,
+        (b.subtitle || '').trim(),
+        (b.description || '').trim(),
+        (b.badge || '').trim(),
+        (b.cover_emoji || '📦').trim(),
+        priceVnd,
+        compareVnd,
+        (b.delivery_url || '').trim(),
+        (b.delivery_note || '').trim(),
+        Date.now()
+      );
+    const product = db.prepare('SELECT * FROM store_products WHERE id = ?').get(Number(ins.lastInsertRowid));
+    res.status(201).json({ product });
+  });
+
+  router.delete('/store/products/:id', requireAuth, (req: AuthedRequest, res) => {
+    const id = Number(req.params.id);
+    const info = db
+      .prepare('DELETE FROM store_products WHERE id = ? AND user_id = ?')
+      .run(id, req.user!.id);
+    if (info.changes === 0) {
+      res.status(404).json({ error: 'Không tìm thấy sản phẩm.' });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  router.post('/store/links', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.user!.id;
+    if (!req.user!.isPaid) {
+      const count = (
+        db.prepare('SELECT COUNT(*) as c FROM short_links WHERE user_id = ?').get(uid) as { c: number }
+      ).c;
+      if (count >= FREE_LINK_LIMIT) {
+        res.status(402).json({
+          code: 'PLAN_LIMIT_REACHED',
+          error: `Gói Miễn Phí hỗ trợ tối đa ${FREE_LINK_LIMIT} link Affiliate rút gọn. Nâng cấp Pro/Lifetime để tạo không giới hạn!`,
+        });
+        return;
+      }
+    }
+
+    const b = req.body as Partial<ShortLinkRow>;
+    const title = (b.title || '').trim();
+    const targetUrl = (b.target_url || '').trim();
+    if (!title || !/^https?:\/\//i.test(targetUrl)) {
+      res.status(400).json({ error: 'Vui lòng nhập tiêu đề và đường dẫn hợp lệ (bắt đầu bằng http:// hoặc https://).' });
+      return;
+    }
+
+    let code = sanitizeSlug(b.code || title);
+    if (!code || code.length < 3) {
+      code = generateCode('go-', 5).toLowerCase();
+    }
+    while (db.prepare('SELECT id FROM short_links WHERE code = ?').get(code)) {
+      code = `${code.slice(0, 22)}-${Math.floor(10 + Math.random() * 89)}`;
+    }
+
+    const ins = db
+      .prepare(
+        `INSERT INTO short_links (user_id, code, title, target_url, badge, price_label, active, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, 1, ?)`
+      )
+      .run(
+        uid,
+        code,
+        title,
+        targetUrl,
+        (b.badge || '').trim(),
+        (b.price_label || '').trim(),
+        Date.now()
+      );
+    const link = db.prepare('SELECT * FROM short_links WHERE id = ?').get(Number(ins.lastInsertRowid));
+    res.status(201).json({ link });
+  });
+
+  router.delete('/store/links/:id', requireAuth, (req: AuthedRequest, res) => {
+    const id = Number(req.params.id);
+    const info = db
+      .prepare('DELETE FROM short_links WHERE id = ? AND user_id = ?')
+      .run(id, req.user!.id);
+    if (info.changes === 0) {
+      res.status(404).json({ error: 'Không tìm thấy liên kết.' });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  router.post('/store/orders/:id/approve', requireAuth, (req: AuthedRequest, res) => {
+    const id = Number(req.params.id);
+    const order = db
+      .prepare('SELECT * FROM store_orders WHERE id = ? AND store_user_id = ?')
+      .get(id, req.user!.id) as unknown as StoreOrderRow | undefined;
+    if (!order) {
+      res.status(404).json({ error: 'Không tìm thấy đơn hàng.' });
+      return;
+    }
+    settleStoreOrder(db, order.id);
+    const updated = db.prepare('SELECT * FROM store_orders WHERE id = ?').get(order.id);
+    res.json({ ok: true, order: updated });
+  });
+
+  // ---- Public Bio-Storefront & Digital Checkout ----
+  router.get('/public/store/:handle', (req, res) => {
+    const handle = (req.params.handle || '').trim().toLowerCase();
+    const profile = db
+      .prepare('SELECT * FROM store_profiles WHERE LOWER(handle) = ?')
+      .get(handle) as unknown as StoreProfileRow | undefined;
+
+    if (!profile) {
+      res.status(404).json({ error: 'Không tìm thấy gian hàng này.' });
+      return;
+    }
+
+    db.prepare('UPDATE store_profiles SET views_count = views_count + 1 WHERE user_id = ?').run(
+      profile.user_id
+    );
+
+    const owner = db
+      .prepare('SELECT id, role, plan, plan_expires_at, ref_code FROM users WHERE id = ?')
+      .get(profile.user_id) as unknown as Pick<UserRow, 'id' | 'role' | 'plan' | 'plan_expires_at' | 'ref_code'>;
+
+    // CRITICAL SECURITY: NEVER expose delivery_url or delivery_note in public product listing!
+    const products = db
+      .prepare(
+        `SELECT id, title, subtitle, description, badge, cover_emoji, price_vnd, compare_price_vnd, sales_count
+         FROM store_products
+         WHERE user_id = ? AND active = 1
+         ORDER BY sort_order ASC, created_at DESC`
+      )
+      .all(profile.user_id);
+
+    const links = db
+      .prepare(
+        `SELECT id, code, title, badge, price_label, clicks_count
+         FROM short_links
+         WHERE user_id = ? AND active = 1
+         ORDER BY sort_order ASC, created_at DESC`
+      )
+      .all(profile.user_id);
+
+    res.json({
+      profile: {
+        handle: profile.handle,
+        display_name: profile.display_name,
+        headline: profile.headline,
+        bio: profile.bio,
+        avatar_emoji: profile.avatar_emoji,
+        theme: profile.theme,
+        cta_text: profile.cta_text,
+        social_tiktok: profile.social_tiktok,
+        social_facebook: profile.social_facebook,
+        social_zalo: profile.social_zalo,
+        social_website: profile.social_website,
+        views_count: profile.views_count + 1,
+      },
+      products,
+      links,
+      ownerRefCode: owner?.ref_code || '',
+      showBranding: owner ? !isPaidPlan(owner) : true,
+      demoMode: process.env.DEMO_MODE !== 'false',
+    });
+  });
+
+  router.post('/public/store/:handle/lead', (req, res) => {
+    const handle = (req.params.handle || '').trim().toLowerCase();
+    const profile = db
+      .prepare('SELECT user_id FROM store_profiles WHERE LOWER(handle) = ?')
+      .get(handle) as { user_id: number } | undefined;
+    if (!profile) {
+      res.status(404).json({ error: 'Gian hàng không tồn tại.' });
+      return;
+    }
+
+    const { name, contact, note } = req.body as { name?: string; contact?: string; note?: string };
+    if (!name?.trim() || !contact?.trim()) {
+      res.status(400).json({ error: 'Vui lòng nhập tên và số Zalo hoặc Email.' });
+      return;
+    }
+
+    db.prepare(
+      `INSERT INTO store_leads (store_user_id, name, contact, note, source, created_at)
+       VALUES (?, ?, ?, ?, 'bio_store', ?)`
+    ).run(
+      profile.user_id,
+      name.trim().slice(0, 120),
+      contact.trim().slice(0, 120),
+      (note || '').trim().slice(0, 300),
+      Date.now()
+    );
+
+    res.status(201).json({ ok: true });
+  });
+
+  router.post('/public/store/:handle/checkout', (req, res) => {
+    const handle = (req.params.handle || '').trim().toLowerCase();
+    const profile = db
+      .prepare('SELECT * FROM store_profiles WHERE LOWER(handle) = ?')
+      .get(handle) as unknown as StoreProfileRow | undefined;
+    if (!profile) {
+      res.status(404).json({ error: 'Gian hàng không tồn tại.' });
+      return;
+    }
+
+    const { productId, buyerName, buyerContact } = req.body as {
+      productId?: number;
+      buyerName?: string;
+      buyerContact?: string;
+    };
+    const product = db
+      .prepare('SELECT * FROM store_products WHERE id = ? AND user_id = ? AND active = 1')
+      .get(Number(productId), profile.user_id) as unknown as StoreProductRow | undefined;
+
+    if (!product) {
+      res.status(404).json({ error: 'Sản phẩm không tồn tại.' });
+      return;
+    }
+    if (!buyerName?.trim() || !buyerContact?.trim()) {
+      res.status(400).json({ error: 'Vui lòng nhập họ tên và Zalo/Email để nhận sản phẩm.' });
+      return;
+    }
+
+    let orderCode = generateCode('CKS', 7);
+    while (db.prepare('SELECT id FROM store_orders WHERE order_code = ?').get(orderCode)) {
+      orderCode = generateCode('CKS', 7);
+    }
+
+    const now = Date.now();
+    const isFree = product.price_vnd <= 0;
+    const ins = db
+      .prepare(
+        `INSERT INTO store_orders
+         (order_code, store_user_id, product_id, buyer_name, buyer_contact, amount_vnd, status, paid_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        orderCode,
+        profile.user_id,
+        product.id,
+        buyerName.trim().slice(0, 120),
+        buyerContact.trim().slice(0, 120),
+        product.price_vnd,
+        isFree ? 'paid' : 'pending',
+        isFree ? now : null,
+        now
+      );
+
+    if (isFree) {
+      db.prepare('UPDATE store_products SET sales_count = sales_count + 1 WHERE id = ?').run(product.id);
+    }
+
+    // Also store as lead automatically!
+    db.prepare(
+      `INSERT INTO store_leads (store_user_id, name, contact, note, source, created_at)
+       VALUES (?, ?, ?, ?, 'checkout', ?)`
+    ).run(
+      profile.user_id,
+      buyerName.trim().slice(0, 120),
+      buyerContact.trim().slice(0, 120),
+      `Đặt mua: ${product.title} (${orderCode})`,
+      now
+    );
+
+    const settings = getSettingsMap(db);
+    const bankBin = profile.bank_bin || settings.bank_bin || '970422';
+    const bankAccountNo = profile.bank_account_no || settings.bank_account_no || '786898989';
+    const bankAccountName = profile.bank_account_name || settings.bank_account_name || 'TRAN THANH CONG';
+    const bank = getBankByBin(bankBin);
+
+    const order = db
+      .prepare('SELECT * FROM store_orders WHERE id = ?')
+      .get(Number(ins.lastInsertRowid)) as unknown as StoreOrderRow;
+
+    const vietQrUrl = buildVietQrUrl({
+      bankBin,
+      accountNo: bankAccountNo,
+      accountName: bankAccountName,
+      amount: order.amount_vnd,
+      memo: order.order_code,
+    });
+
+    res.status(201).json({
+      order,
+      product: {
+        id: product.id,
+        title: product.title,
+        cover_emoji: product.cover_emoji,
+        price_vnd: product.price_vnd,
+      },
+      bank: {
+        bin: bank.bin,
+        shortName: bank.shortName,
+        name: bank.name,
+        accountNo: bankAccountNo,
+        accountName: bankAccountName,
+      },
+      vietQrUrl,
+      // Only expose delivery secret immediately if product is free (already paid)!
+      delivery: isFree
+        ? {
+            url: resolveDeliveryUrl(order.order_code, product.delivery_url),
+            note: product.delivery_note,
+          }
+        : null,
+    });
+  });
+
+  router.get('/public/store-orders/:orderCode', (req, res) => {
+    const code = (req.params.orderCode || '').toUpperCase();
+    const order = db
+      .prepare('SELECT * FROM store_orders WHERE UPPER(order_code) = ?')
+      .get(code) as unknown as StoreOrderRow | undefined;
+    if (!order) {
+      res.status(404).json({ error: 'Không tìm thấy đơn hàng.' });
+      return;
+    }
+    const product = db
+      .prepare('SELECT * FROM store_products WHERE id = ?')
+      .get(order.product_id) as unknown as StoreProductRow;
+    const profile = db
+      .prepare('SELECT * FROM store_profiles WHERE user_id = ?')
+      .get(order.store_user_id) as unknown as StoreProfileRow;
+    const settings = getSettingsMap(db);
+    const bankBin = profile?.bank_bin || settings.bank_bin || '970422';
+    const bankAccountNo = profile?.bank_account_no || settings.bank_account_no || '786898989';
+    const bankAccountName = profile?.bank_account_name || settings.bank_account_name || 'TRAN THANH CONG';
+
+    res.json({
+      order,
+      product: {
+        id: product.id,
+        title: product.title,
+        cover_emoji: product.cover_emoji,
+        price_vnd: product.price_vnd,
+      },
+      vietQrUrl: buildVietQrUrl({
+        bankBin,
+        accountNo: bankAccountNo,
+        accountName: bankAccountName,
+        amount: order.amount_vnd,
+        memo: order.order_code,
+      }),
+      delivery:
+        order.status === 'paid'
+          ? {
+              url: resolveDeliveryUrl(order.order_code, product.delivery_url),
+              note: product.delivery_note,
+            }
+          : null,
+    });
+  });
+
+  // Secure Paid Digital Product File Download Endpoint
+  router.get('/public/store-orders/:orderCode/download', (req, res) => {
+    const code = (req.params.orderCode || '').toUpperCase();
+    const order = db
+      .prepare('SELECT * FROM store_orders WHERE UPPER(order_code) = ?')
+      .get(code) as unknown as StoreOrderRow | undefined;
+    if (!order) {
+      res.status(404).json({ error: 'Không tìm thấy đơn hàng.' });
+      return;
+    }
+    if (order.status !== 'paid') {
+      res.status(402).json({ error: 'Đơn hàng chưa hoàn tất thanh toán VietQR.' });
+      return;
+    }
+    const product = db
+      .prepare('SELECT delivery_url FROM store_products WHERE id = ?')
+      .get(order.product_id) as { delivery_url: string } | undefined;
+    if (!product || !product.delivery_url) {
+      res.status(404).json({ error: 'Không tìm thấy file sản phẩm.' });
+      return;
+    }
+    if (product.delivery_url.trim().toLowerCase().startsWith('internal://')) {
+      const file = getDigitalProductFile(product.delivery_url);
+      if (!file) {
+        res.status(404).json({ error: 'Gói tài nguyên số không tồn tại.' });
+        return;
+      }
+      res.setHeader('Content-Type', file.contentType);
+      res.setHeader('Content-Disposition', `attachment; filename="${file.filename}"`);
+      res.send(file.content);
+      return;
+    }
+    res.redirect(302, product.delivery_url);
+  });
+
+  router.post('/public/store-orders/:orderCode/notify', (req, res) => {
+    const code = (req.params.orderCode || '').toUpperCase();
+    const { payerNote } = req.body as { payerNote?: string };
+    const order = db
+      .prepare('SELECT * FROM store_orders WHERE UPPER(order_code) = ?')
+      .get(code) as unknown as StoreOrderRow | undefined;
+    if (!order) {
+      res.status(404).json({ error: 'Không tìm thấy đơn hàng.' });
+      return;
+    }
+    db.prepare('UPDATE store_orders SET payer_note = ? WHERE id = ?').run(
+      (payerNote || 'Đã chuyển khoản').trim().slice(0, 200),
+      order.id
+    );
+    res.json({ ok: true });
+  });
+
+  router.post('/public/store-orders/:orderCode/demo-pay', (req, res) => {
+    if (process.env.DEMO_MODE === 'false') {
+      res.status(403).json({ error: 'Demo mode disabled.' });
+      return;
+    }
+    const code = (req.params.orderCode || '').toUpperCase();
+    const order = db
+      .prepare('SELECT * FROM store_orders WHERE UPPER(order_code) = ?')
+      .get(code) as unknown as StoreOrderRow | undefined;
+    if (!order) {
+      res.status(404).json({ error: 'Không tìm thấy đơn hàng.' });
+      return;
+    }
+    settleStoreOrder(db, order.id);
+    const product = db
+      .prepare('SELECT delivery_url, delivery_note FROM store_products WHERE id = ?')
+      .get(order.product_id) as { delivery_url: string; delivery_note: string };
+    res.json({
+      ok: true,
+      status: 'paid',
+      delivery: {
+        url: resolveDeliveryUrl(order.order_code, product.delivery_url),
+        note: product.delivery_note,
+      },
+    });
+  });
+
+  return router;
+}
+
+export function createRedirectHandler(db: DatabaseSync) {
+  return (req: import('express').Request, res: import('express').Response) => {
+    const code = (req.params.code || '').trim().toLowerCase();
+    const link = db
+      .prepare('SELECT * FROM short_links WHERE LOWER(code) = ? AND active = 1')
+      .get(code) as unknown as ShortLinkRow | undefined;
+
+    if (!link) {
+      res.status(404).send('Link không tồn tại hoặc đã bị tắt.');
+      return;
+    }
+
+    const daySalt = new Date().toISOString().slice(0, 10);
+    const rawIp = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown');
+    const ipHash = crypto.createHash('sha256').update(`${rawIp}:${daySalt}`).digest('hex').slice(0, 24);
+    const ua = String(req.headers['user-agent'] || '');
+    const device = /mobile|android|iphone|ipad/i.test(ua) ? 'mobile' : 'desktop';
+    const referrer = String(req.headers.referer || '').slice(0, 200);
+
+    const existingToday = db
+      .prepare('SELECT id FROM link_clicks WHERE link_id = ? AND ip_hash = ? LIMIT 1')
+      .get(link.id, ipHash);
+
+    db.prepare(
+      'INSERT INTO link_clicks (link_id, ip_hash, referrer, device, created_at) VALUES (?, ?, ?, ?, ?)'
+    ).run(link.id, ipHash, referrer, device, Date.now());
+
+    if (existingToday) {
+      db.prepare('UPDATE short_links SET clicks_count = clicks_count + 1 WHERE id = ?').run(link.id);
+    } else {
+      db.prepare(
+        'UPDATE short_links SET clicks_count = clicks_count + 1, unique_clicks_count = unique_clicks_count + 1 WHERE id = ?'
+      ).run(link.id);
+    }
+
+    res.redirect(302, link.target_url);
+  };
+}

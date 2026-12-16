@@ -1,0 +1,280 @@
+import { Router } from 'express';
+import type { DatabaseSync } from 'node:sqlite';
+import { requireAuth, type AuthedRequest } from '../auth.ts';
+import { getSettingsMap } from '../db.ts';
+import { buildVietQrUrl, generateCode, getBankByBin } from '../vietqr.ts';
+
+export interface InvoiceItem {
+  name: string;
+  qty: number;
+  unitPrice: number;
+}
+
+interface InvoiceRow {
+  id: number;
+  user_id: number;
+  slug: string;
+  payment_code: string;
+  invoice_number: string;
+  title: string;
+  client_name: string;
+  client_email: string;
+  client_phone: string;
+  items_json: string;
+  discount_pct: number;
+  tax_pct: number;
+  subtotal_vnd: number;
+  total_vnd: number;
+  bank_bin: string;
+  bank_account_no: string;
+  bank_account_name: string;
+  notes: string;
+  due_date: string;
+  status: 'unpaid' | 'notified' | 'paid';
+  payer_note: string;
+  paid_at: number | null;
+  created_at: number;
+}
+
+const FREE_INVOICE_LIMIT = 3;
+
+function formatInvoice(row: InvoiceRow) {
+  let items: InvoiceItem[] = [];
+  try {
+    items = JSON.parse(row.items_json) as InvoiceItem[];
+  } catch {
+    items = [];
+  }
+  const bank = getBankByBin(row.bank_bin);
+  const vietQrUrl = buildVietQrUrl({
+    bankBin: row.bank_bin,
+    accountNo: row.bank_account_no,
+    accountName: row.bank_account_name,
+    amount: row.total_vnd,
+    memo: row.payment_code,
+  });
+  return {
+    ...row,
+    items,
+    bank,
+    vietQrUrl,
+  };
+}
+
+export function createInvoiceRouter(db: DatabaseSync): Router {
+  const router = Router();
+
+  router.get('/invoices', requireAuth, (req: AuthedRequest, res) => {
+    const rows = db
+      .prepare('SELECT * FROM invoices WHERE user_id = ? ORDER BY created_at DESC')
+      .all(req.user!.id) as unknown as InvoiceRow[];
+    res.json({
+      invoices: rows.map(formatInvoice),
+      limit: req.user!.isPaid ? null : FREE_INVOICE_LIMIT,
+    });
+  });
+
+  router.post('/invoices', requireAuth, (req: AuthedRequest, res) => {
+    const uid = req.user!.id;
+    if (!req.user!.isPaid) {
+      const count = (
+        db.prepare('SELECT COUNT(*) as c FROM invoices WHERE user_id = ?').get(uid) as { c: number }
+      ).c;
+      if (count >= FREE_INVOICE_LIMIT) {
+        res.status(402).json({
+          code: 'PLAN_LIMIT_REACHED',
+          error: `Gói Miễn Phí chỉ hỗ trợ tối đa ${FREE_INVOICE_LIMIT} hóa đơn VietQR. Nâng cấp Pro/Lifetime để tạo không giới hạn!`,
+        });
+        return;
+      }
+    }
+
+    const body = req.body as {
+      title?: string;
+      invoice_number?: string;
+      client_name?: string;
+      client_email?: string;
+      client_phone?: string;
+      items?: InvoiceItem[];
+      discount_pct?: number;
+      tax_pct?: number;
+      bank_bin?: string;
+      bank_account_no?: string;
+      bank_account_name?: string;
+      notes?: string;
+      due_date?: string;
+    };
+
+    const title = (body.title || '').trim();
+    const clientName = (body.client_name || '').trim();
+    const rawItems = Array.isArray(body.items) ? body.items : [];
+    const items: InvoiceItem[] = rawItems
+      .filter((it) => it && String(it.name || '').trim())
+      .map((it) => ({
+        name: String(it.name).trim(),
+        qty: Math.max(1, Number(it.qty) || 1),
+        unitPrice: Math.max(0, Math.round(Number(it.unitPrice) || 0)),
+      }));
+
+    if (!title || !clientName || items.length === 0) {
+      res.status(400).json({ error: 'Vui lòng nhập tiêu đề, tên khách hàng và ít nhất 1 hạng mục.' });
+      return;
+    }
+
+    const discountPct = Math.max(0, Math.min(100, Number(body.discount_pct) || 0));
+    const taxPct = Math.max(0, Math.min(30, Number(body.tax_pct) || 0));
+    const subtotal = items.reduce((sum, it) => sum + it.qty * it.unitPrice, 0);
+    const afterDiscount = subtotal * (1 - discountPct / 100);
+    const total = Math.round(afterDiscount * (1 + taxPct / 100));
+
+    const settings = getSettingsMap(db);
+    const bankBin = (body.bank_bin || req.user!.bank_bin || settings.bank_bin || '970422').trim();
+    const bankAccountNo = (
+      body.bank_account_no ||
+      req.user!.bank_account_no ||
+      settings.bank_account_no ||
+      '786898989'
+    ).trim();
+    const bankAccountName = (
+      body.bank_account_name ||
+      req.user!.bank_account_name ||
+      settings.bank_account_name ||
+      req.user!.name
+    )
+      .trim()
+      .toUpperCase();
+
+    let slug = generateCode('INV-', 6);
+    while (db.prepare('SELECT id FROM invoices WHERE slug = ?').get(slug)) {
+      slug = generateCode('INV-', 6);
+    }
+    let paymentCode = generateCode('CKI', 7);
+    while (db.prepare('SELECT id FROM invoices WHERE payment_code = ?').get(paymentCode)) {
+      paymentCode = generateCode('CKI', 7);
+    }
+
+    const invoiceNumber =
+      (body.invoice_number || '').trim() || `HD-${new Date().getFullYear()}-${Math.floor(100 + Math.random() * 900)}`;
+
+    const now = Date.now();
+    const ins = db
+      .prepare(
+        `INSERT INTO invoices
+         (user_id, slug, payment_code, invoice_number, title, client_name, client_email, client_phone, items_json, discount_pct, tax_pct, subtotal_vnd, total_vnd, bank_bin, bank_account_no, bank_account_name, notes, due_date, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unpaid', ?)`
+      )
+      .run(
+        uid,
+        slug,
+        paymentCode,
+        invoiceNumber,
+        title,
+        clientName,
+        (body.client_email || '').trim(),
+        (body.client_phone || '').trim(),
+        JSON.stringify(items),
+        discountPct,
+        taxPct,
+        subtotal,
+        total,
+        bankBin,
+        bankAccountNo,
+        bankAccountName,
+        (body.notes || '').trim(),
+        (body.due_date || '').trim(),
+        now
+      );
+
+    const created = db
+      .prepare('SELECT * FROM invoices WHERE id = ?')
+      .get(Number(ins.lastInsertRowid)) as unknown as InvoiceRow;
+    res.status(201).json({ invoice: formatInvoice(created) });
+  });
+
+  router.patch('/invoices/:id/status', requireAuth, (req: AuthedRequest, res) => {
+    const id = Number(req.params.id);
+    const { status } = req.body as { status?: 'unpaid' | 'notified' | 'paid' };
+    if (!status || !['unpaid', 'notified', 'paid'].includes(status)) {
+      res.status(400).json({ error: 'Trạng thái không hợp lệ.' });
+      return;
+    }
+    const row = db
+      .prepare('SELECT * FROM invoices WHERE id = ? AND user_id = ?')
+      .get(id, req.user!.id) as unknown as InvoiceRow | undefined;
+    if (!row) {
+      res.status(404).json({ error: 'Không tìm thấy hóa đơn.' });
+      return;
+    }
+    db.prepare('UPDATE invoices SET status = ?, paid_at = ? WHERE id = ?').run(
+      status,
+      status === 'paid' ? Date.now() : null,
+      id
+    );
+    const updated = db.prepare('SELECT * FROM invoices WHERE id = ?').get(id) as unknown as InvoiceRow;
+    res.json({ invoice: formatInvoice(updated) });
+  });
+
+  router.delete('/invoices/:id', requireAuth, (req: AuthedRequest, res) => {
+    const id = Number(req.params.id);
+    const info = db
+      .prepare('DELETE FROM invoices WHERE id = ? AND user_id = ?')
+      .run(id, req.user!.id);
+    if (info.changes === 0) {
+      res.status(404).json({ error: 'Không tìm thấy hóa đơn.' });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  // Public Client Payment Link
+  router.get('/public/invoices/:slug', (req, res) => {
+    const slug = (req.params.slug || '').trim();
+    const row = db
+      .prepare('SELECT * FROM invoices WHERE UPPER(slug) = UPPER(?)')
+      .get(slug) as unknown as InvoiceRow | undefined;
+    if (!row) {
+      res.status(404).json({ error: 'Không tìm thấy hóa đơn thanh toán.' });
+      return;
+    }
+    const seller = db
+      .prepare('SELECT name, handle, ref_code, plan, role, plan_expires_at FROM users WHERE id = ?')
+      .get(row.user_id) as
+      | { name: string; handle: string; ref_code: string; plan: string; role: string; plan_expires_at: number | null }
+      | undefined;
+
+    res.json({
+      invoice: formatInvoice(row),
+      seller: seller
+        ? {
+            name: seller.name,
+            handle: seller.handle,
+            refCode: seller.ref_code,
+          }
+        : null,
+    });
+  });
+
+  router.post('/public/invoices/:slug/notify-paid', (req, res) => {
+    const slug = (req.params.slug || '').trim();
+    const { payerNote } = req.body as { payerNote?: string };
+    const row = db
+      .prepare('SELECT * FROM invoices WHERE UPPER(slug) = UPPER(?)')
+      .get(slug) as unknown as InvoiceRow | undefined;
+    if (!row) {
+      res.status(404).json({ error: 'Không tìm thấy hóa đơn.' });
+      return;
+    }
+    if (row.status === 'paid') {
+      res.json({ invoice: formatInvoice(row) });
+      return;
+    }
+    db.prepare(`UPDATE invoices SET status = 'notified', payer_note = ? WHERE id = ?`).run(
+      (payerNote || 'Khách hàng đã xác nhận chuyển khoản').trim().slice(0, 250),
+      row.id
+    );
+    const updated = db.prepare('SELECT * FROM invoices WHERE id = ?').get(row.id) as unknown as InvoiceRow;
+    res.json({ invoice: formatInvoice(updated) });
+  });
+
+  return router;
+}

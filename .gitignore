@@ -1,0 +1,10 @@
+node_modules/
+dist/
+data/
+tools/
+.env
+THONG_TIN_QUAN_TRI_BI_MAT.txt
+LINK_WEB_CONG_KHAI.txt
+*.log
+.DS_Store
+Thumbs.db
