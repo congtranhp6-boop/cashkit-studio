@@ -2,12 +2,24 @@ import { Router } from 'express';
 import type { DatabaseSync } from 'node:sqlite';
 import { requireAuth, type AuthedRequest } from '../auth.ts';
 import { getSetting } from '../db.ts';
+import { asString, createRateLimiter, getClientIp } from '../security.ts';
 import { generateMarketingCopy, type CopyFramework } from '../copyEngine.ts';
 
 const FREE_DAILY_COPY_LIMIT = 5;
 
 export function createCopyAndStudioRouter(db: DatabaseSync): Router {
   const router = Router();
+
+  const copyLimiter = createRateLimiter({
+    windowMs: 5 * 60 * 1000,
+    max: 10,
+    keyPrefix: 'copy_gen',
+    keyFn: (req) => {
+      const uid = (req as AuthedRequest).user?.id;
+      return uid ? `u:${uid}` : `ip:${getClientIp(req)}`;
+    },
+    message: 'Bạn tạo nội dung quá nhanh. Vui lòng đợi vài phút rồi thử lại.',
+  });
 
   // ---- Dashboard Overview Stats ----
   router.get('/dashboard/overview', requireAuth, (req: AuthedRequest, res) => {
@@ -109,7 +121,7 @@ export function createCopyAndStudioRouter(db: DatabaseSync): Router {
     });
   });
 
-  router.post('/copy/generate', requireAuth, async (req: AuthedRequest, res) => {
+  router.post('/copy/generate', requireAuth, copyLimiter, async (req: AuthedRequest, res) => {
     const uid = req.user!.id;
     const since = Date.now() - 24 * 60 * 60 * 1000;
     const usedToday = (
@@ -126,16 +138,8 @@ export function createCopyAndStudioRouter(db: DatabaseSync): Router {
       return;
     }
 
-    const body = req.body as {
-      productName?: string;
-      audience?: string;
-      benefit?: string;
-      offer?: string;
-      framework?: CopyFramework;
-      language?: 'vi' | 'en';
-    };
-
-    const productName = (body.productName || '').trim();
+    const body = req.body as Record<string, unknown>;
+    const productName = asString(body.productName, 120);
     if (!productName) {
       res.status(400).json({ error: 'Vui lòng nhập tên sản phẩm hoặc dịch vụ.' });
       return;
@@ -157,9 +161,9 @@ export function createCopyAndStudioRouter(db: DatabaseSync): Router {
 
     const result = await generateMarketingCopy({
       productName,
-      audience: body.audience || '',
-      benefit: body.benefit || '',
-      offer: body.offer || '',
+      audience: asString(body.audience, 160),
+      benefit: asString(body.benefit, 240),
+      offer: asString(body.offer, 160),
       framework,
       language,
       geminiApiKey,
@@ -204,20 +208,41 @@ export function createCopyAndStudioRouter(db: DatabaseSync): Router {
       });
       return;
     }
-    const { name, config } = req.body as { name?: string; config?: Record<string, unknown> };
-    if (!name?.trim() || !config) {
-      res.status(400).json({ error: 'Vui lòng đặt tên preset.' });
+    const body = req.body as { name?: unknown; config?: unknown };
+    const cleanName = asString(body.name, 60);
+    if (
+      !cleanName ||
+      !body.config ||
+      typeof body.config !== 'object' ||
+      Array.isArray(body.config)
+    ) {
+      res.status(400).json({ error: 'Vui lòng đặt tên preset và cấu hình hợp lệ.' });
+      return;
+    }
+    const serialized = JSON.stringify(body.config);
+    if (serialized.length > 16384) {
+      res.status(400).json({ error: 'Cấu hình preset quá lớn (tối đa 16KB).' });
       return;
     }
     const ins = db
       .prepare('INSERT INTO brand_presets (user_id, name, config_json, created_at) VALUES (?, ?, ?, ?)')
-      .run(req.user!.id, name.trim().slice(0, 60), JSON.stringify(config), Date.now());
-    res.status(201).json({ id: Number(ins.lastInsertRowid), name: name.trim(), config });
+      .run(req.user!.id, cleanName, serialized, Date.now());
+    res.status(201).json({ id: Number(ins.lastInsertRowid), name: cleanName, config: body.config });
   });
 
   router.delete('/studio/presets/:id', requireAuth, (req: AuthedRequest, res) => {
     const id = Number(req.params.id);
-    db.prepare('DELETE FROM brand_presets WHERE id = ? AND user_id = ?').run(id, req.user!.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'ID preset không hợp lệ.' });
+      return;
+    }
+    const info = db
+      .prepare('DELETE FROM brand_presets WHERE id = ? AND user_id = ?')
+      .run(id, req.user!.id);
+    if (info.changes === 0) {
+      res.status(404).json({ error: 'Không tìm thấy preset.' });
+      return;
+    }
     res.json({ ok: true });
   });
 

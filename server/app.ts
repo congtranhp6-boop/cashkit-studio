@@ -3,6 +3,7 @@ import path from 'node:path';
 import express from 'express';
 import type { DatabaseSync } from 'node:sqlite';
 import { attachUser } from './auth.ts';
+import { securityHeadersMiddleware, sanitizeJsonBodyMiddleware } from './security.ts';
 import { createAuthRouter } from './routes/authRoutes.ts';
 import { createBillingRouter } from './routes/billingRoutes.ts';
 import { createInvoiceRouter } from './routes/invoiceRoutes.ts';
@@ -42,7 +43,10 @@ function injectSeoMeta(html: string, title: string, description: string): string
 export function createApp(db: DatabaseSync): express.Express {
   const app = express();
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '4mb' }));
+  app.set('trust proxy', 1);
+  app.use(securityHeadersMiddleware);
+  app.use(express.json({ limit: '512kb' }));
+  app.use(sanitizeJsonBodyMiddleware);
   app.use(attachUser(db));
 
   app.get('/api/health', (_req, res) => {
@@ -56,7 +60,7 @@ export function createApp(db: DatabaseSync): express.Express {
   app.use('/api', createStoreRouter(db));
   app.use('/api', createCopyAndStudioRouter(db));
   app.use('/api', createAffiliateRouter(db));
-  app.use('/api', createAdminRouter(db));
+  app.use('/api/admin', createAdminRouter(db));
 
   // Public Short Link Click Tracker & 302 Redirect
   app.get('/r/:code', createRedirectHandler(db));
@@ -124,6 +128,18 @@ export function createApp(db: DatabaseSync): express.Express {
   });
 
   app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    const e = err as { status?: number; statusCode?: number; type?: string };
+    if (
+      e?.type === 'entity.parse.failed' ||
+      (err instanceof SyntaxError && (e?.status === 400 || e?.statusCode === 400))
+    ) {
+      res.status(400).json({ error: 'Dữ liệu JSON gửi lên không hợp lệ.' });
+      return;
+    }
+    if (e?.type === 'entity.too.large' || e?.status === 413 || e?.statusCode === 413) {
+      res.status(413).json({ error: 'Dữ liệu gửi lên vượt quá giới hạn dung lượng (512KB).' });
+      return;
+    }
     console.error('[CashKit Error]', err);
     res.status(500).json({ error: 'Đã xảy ra lỗi hệ thống nội bộ.' });
   });

@@ -128,7 +128,7 @@ export function InvoicesPage() {
   const markStatus = async (id: number, status: 'paid' | 'unpaid') => {
     await apiFetch(`/api/invoices/${id}/status`, {
       method: 'PATCH',
-      body: JSON.stringify({ status }),
+      body: JSON.stringify({ status, confirmManual: true }),
     });
     await loadInvoices();
   };

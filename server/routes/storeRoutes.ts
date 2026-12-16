@@ -1,8 +1,15 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
 import type { DatabaseSync } from 'node:sqlite';
-import { isPaidPlan, requireAuth, type AuthedRequest, type UserRow } from '../auth.ts';
+import {
+  isPaidPlan,
+  requireAuth,
+  type AuthedRequest,
+  type SafeUser,
+  type UserRow,
+} from '../auth.ts';
 import { getSettingsMap } from '../db.ts';
+import { asString, createRateLimiter, isReservedHandle } from '../security.ts';
 import { buildVietQrUrl, formatTransferMemoForBank, generateCode, getBankByBin } from '../vietqr.ts';
 import { getDigitalProductFile } from '../digitalProducts.ts';
 import { settleStoreOrder } from './billingRoutes.ts';
@@ -97,25 +104,51 @@ function sanitizeSlug(raw: string): string {
     .slice(0, 32);
 }
 
+function ensureStoreProfile(db: DatabaseSync, user: SafeUser): StoreProfileRow {
+  let profile = db
+    .prepare('SELECT * FROM store_profiles WHERE user_id = ?')
+    .get(user.id) as unknown as StoreProfileRow | undefined;
+
+  if (!profile) {
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO store_profiles (user_id, handle, display_name, updated_at) VALUES (?, ?, ?, ?)`
+    ).run(user.id, user.handle, user.name, now);
+    profile = db
+      .prepare('SELECT * FROM store_profiles WHERE user_id = ?')
+      .get(user.id) as unknown as StoreProfileRow;
+  }
+  return profile;
+}
+
 export function createStoreRouter(db: DatabaseSync): Router {
   const router = Router();
+
+  const leadLimiter = createRateLimiter({
+    windowMs: 10 * 60 * 1000,
+    max: 5,
+    keyPrefix: 'pub_lead',
+    message: 'Bạn đã gửi thông tin quá nhiều lần, vui lòng thử lại sau ít phút.',
+  });
+
+  const storeCheckoutLimiter = createRateLimiter({
+    windowMs: 10 * 60 * 1000,
+    max: 10,
+    keyPrefix: 'pub_store_co',
+    message: 'Bạn tạo đơn hàng quá nhanh, vui lòng thử lại sau ít phút.',
+  });
+
+  const storeNotifyLimiter = createRateLimiter({
+    windowMs: 10 * 60 * 1000,
+    max: 12,
+    keyPrefix: 'pub_store_ntf',
+    message: 'Bạn gửi thông báo quá nhiều lần, vui lòng đợi ít phút.',
+  });
 
   // ---- Authenticated Seller Store Management ----
   router.get('/store/dashboard', requireAuth, (req: AuthedRequest, res) => {
     const uid = req.user!.id;
-    let profile = db
-      .prepare('SELECT * FROM store_profiles WHERE user_id = ?')
-      .get(uid) as unknown as StoreProfileRow | undefined;
-
-    if (!profile) {
-      const now = Date.now();
-      db.prepare(
-        `INSERT INTO store_profiles (user_id, handle, display_name, updated_at) VALUES (?, ?, ?, ?)`
-      ).run(uid, req.user!.handle, req.user!.name, now);
-      profile = db
-        .prepare('SELECT * FROM store_profiles WHERE user_id = ?')
-        .get(uid) as unknown as StoreProfileRow;
-    }
+    const profile = ensureStoreProfile(db, req.user!);
 
     const products = db
       .prepare('SELECT * FROM store_products WHERE user_id = ? ORDER BY sort_order ASC, created_at DESC')
@@ -153,55 +186,126 @@ export function createStoreRouter(db: DatabaseSync): Router {
     });
   });
 
+  router.get('/store/profile', requireAuth, (req: AuthedRequest, res) => {
+    const profile = ensureStoreProfile(db, req.user!);
+    res.json({ profile });
+  });
+
+  router.get('/store/products', requireAuth, (req: AuthedRequest, res) => {
+    const products = db
+      .prepare('SELECT * FROM store_products WHERE user_id = ? ORDER BY sort_order ASC, created_at DESC')
+      .all(req.user!.id) as unknown as StoreProductRow[];
+    res.json({
+      products,
+      limit: req.user!.isPaid ? null : FREE_PRODUCT_LIMIT,
+    });
+  });
+
+  router.get('/store/links', requireAuth, (req: AuthedRequest, res) => {
+    const links = db
+      .prepare('SELECT * FROM short_links WHERE user_id = ? ORDER BY sort_order ASC, created_at DESC')
+      .all(req.user!.id) as unknown as ShortLinkRow[];
+    res.json({
+      links,
+      limit: req.user!.isPaid ? null : FREE_LINK_LIMIT,
+    });
+  });
+
+  router.get('/store/orders', requireAuth, (req: AuthedRequest, res) => {
+    const orders = db
+      .prepare(
+        `SELECT o.*, p.title as product_title
+         FROM store_orders o
+         LEFT JOIN store_products p ON p.id = o.product_id
+         WHERE o.store_user_id = ?
+         ORDER BY o.created_at DESC
+         LIMIT 50`
+      )
+      .all(req.user!.id);
+    res.json({ orders });
+  });
+
+  router.get('/store/leads', requireAuth, (req: AuthedRequest, res) => {
+    const leads = db
+      .prepare('SELECT * FROM store_leads WHERE store_user_id = ? ORDER BY created_at DESC LIMIT 100')
+      .all(req.user!.id);
+    res.json({ leads });
+  });
+
   router.put('/store/profile', requireAuth, (req: AuthedRequest, res) => {
     const uid = req.user!.id;
-    const b = req.body as Partial<StoreProfileRow>;
-    const current = db
-      .prepare('SELECT * FROM store_profiles WHERE user_id = ?')
-      .get(uid) as unknown as StoreProfileRow;
+    const b = req.body as Record<string, unknown>;
+    const current = ensureStoreProfile(db, req.user!);
 
     let nextHandle = current.handle;
-    if (b.handle && b.handle.trim() && b.handle.trim().toLowerCase() !== current.handle) {
-      const clean = sanitizeSlug(b.handle).replace(/-/g, '');
+    const rawHandle = asString(b.handle, 32);
+    if (rawHandle && rawHandle.toLowerCase() !== current.handle) {
+      const clean = sanitizeSlug(rawHandle).replace(/-/g, '').slice(0, 20);
       if (clean.length < 3) {
         res.status(400).json({ error: 'Đường dẫn gian hàng phải ít nhất 3 ký tự (a-z, 0-9).' });
         return;
       }
-      const conflict = db
+      if (req.user!.role !== 'admin' && isReservedHandle(clean)) {
+        res.status(400).json({
+          error: 'Đường dẫn gian hàng này thuộc danh sách hệ thống bảo lưu, vui lòng chọn tên khác.',
+        });
+        return;
+      }
+      const conflictProfile = db
         .prepare('SELECT user_id FROM store_profiles WHERE handle = ? AND user_id != ?')
         .get(clean, uid);
-      if (conflict) {
+      const conflictUser = db
+        .prepare('SELECT id FROM users WHERE handle = ? AND id != ?')
+        .get(clean, uid);
+      if (conflictProfile || conflictUser) {
         res.status(409).json({ error: 'Đường dẫn này đã có người dùng.' });
         return;
       }
       nextHandle = clean;
-      db.prepare('UPDATE users SET handle = ? WHERE id = ?').run(clean, uid);
     }
 
-    db.prepare(
-      `UPDATE store_profiles SET
-       handle = ?, display_name = ?, headline = ?, bio = ?, avatar_emoji = ?, theme = ?,
-       cta_text = ?, social_tiktok = ?, social_facebook = ?, social_zalo = ?, social_website = ?,
-       bank_bin = ?, bank_account_no = ?, bank_account_name = ?, updated_at = ?
-       WHERE user_id = ?`
-    ).run(
-      nextHandle,
-      (b.display_name ?? current.display_name).trim() || current.display_name,
-      (b.headline ?? current.headline).trim(),
-      (b.bio ?? current.bio).trim(),
-      (b.avatar_emoji ?? current.avatar_emoji).trim() || '🚀',
-      (b.theme ?? current.theme).trim() || 'emerald',
-      (b.cta_text ?? current.cta_text).trim(),
-      (b.social_tiktok ?? current.social_tiktok).trim(),
-      (b.social_facebook ?? current.social_facebook).trim(),
-      (b.social_zalo ?? current.social_zalo).trim(),
-      (b.social_website ?? current.social_website).trim(),
-      (b.bank_bin ?? current.bank_bin).trim() || '970415',
-      (b.bank_account_no ?? current.bank_account_no).trim(),
-      (b.bank_account_name ?? current.bank_account_name).trim().toUpperCase(),
-      Date.now(),
-      uid
-    );
+    const pick = (key: string, fallback: string, maxLen = 300) =>
+      b[key] !== undefined ? asString(b[key], maxLen) : fallback;
+
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      if (nextHandle !== current.handle) {
+        db.prepare('UPDATE users SET handle = ? WHERE id = ?').run(nextHandle, uid);
+      }
+      db.prepare(
+        `UPDATE store_profiles SET
+         handle = ?, display_name = ?, headline = ?, bio = ?, avatar_emoji = ?, theme = ?,
+         cta_text = ?, social_tiktok = ?, social_facebook = ?, social_zalo = ?, social_website = ?,
+         bank_bin = ?, bank_account_no = ?, bank_account_name = ?, updated_at = ?
+         WHERE user_id = ?`
+      ).run(
+        nextHandle,
+        pick('display_name', current.display_name, 100) || current.display_name,
+        pick('headline', current.headline, 180),
+        pick('bio', current.bio, 600),
+        pick('avatar_emoji', current.avatar_emoji, 12) || '🚀',
+        pick('theme', current.theme, 32) || 'emerald',
+        pick('cta_text', current.cta_text, 200),
+        pick('social_tiktok', current.social_tiktok, 200),
+        pick('social_facebook', current.social_facebook, 200),
+        pick('social_zalo', current.social_zalo, 200),
+        pick('social_website', current.social_website, 200),
+        pick('bank_bin', current.bank_bin, 16) || '970415',
+        pick('bank_account_no', current.bank_account_no, 32),
+        pick('bank_account_name', current.bank_account_name, 80).toUpperCase(),
+        Date.now(),
+        uid
+      );
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('UNIQUE')) {
+        res.status(409).json({ error: 'Đường dẫn này đã có người dùng.' });
+        return;
+      }
+      throw err;
+    }
 
     const updated = db.prepare('SELECT * FROM store_profiles WHERE user_id = ?').get(uid);
     res.json({ profile: updated });
@@ -222,8 +326,8 @@ export function createStoreRouter(db: DatabaseSync): Router {
       }
     }
 
-    const b = req.body as Partial<StoreProductRow>;
-    const title = (b.title || '').trim();
+    const b = req.body as Record<string, unknown>;
+    const title = asString(b.title, 140);
     if (!title) {
       res.status(400).json({ error: 'Vui lòng nhập tên sản phẩm số.' });
       return;
@@ -240,14 +344,14 @@ export function createStoreRouter(db: DatabaseSync): Router {
       .run(
         uid,
         title,
-        (b.subtitle || '').trim(),
-        (b.description || '').trim(),
-        (b.badge || '').trim(),
-        (b.cover_emoji || '📦').trim(),
+        asString(b.subtitle, 200),
+        asString(b.description, 1000),
+        asString(b.badge, 40),
+        asString(b.cover_emoji, 12) || '📦',
         priceVnd,
         compareVnd,
-        (b.delivery_url || '').trim(),
-        (b.delivery_note || '').trim(),
+        asString(b.delivery_url, 500),
+        asString(b.delivery_note, 500),
         Date.now()
       );
     const product = db.prepare('SELECT * FROM store_products WHERE id = ?').get(Number(ins.lastInsertRowid));
@@ -281,15 +385,15 @@ export function createStoreRouter(db: DatabaseSync): Router {
       }
     }
 
-    const b = req.body as Partial<ShortLinkRow>;
-    const title = (b.title || '').trim();
-    const targetUrl = (b.target_url || '').trim();
+    const b = req.body as Record<string, unknown>;
+    const title = asString(b.title, 140);
+    const targetUrl = asString(b.target_url, 500);
     if (!title || !/^https?:\/\//i.test(targetUrl)) {
       res.status(400).json({ error: 'Vui lòng nhập tiêu đề và đường dẫn hợp lệ (bắt đầu bằng http:// hoặc https://).' });
       return;
     }
 
-    let code = sanitizeSlug(b.code || title);
+    let code = sanitizeSlug(asString(b.code, 40) || title);
     if (!code || code.length < 3) {
       code = generateCode('go-', 5).toLowerCase();
     }
@@ -307,8 +411,8 @@ export function createStoreRouter(db: DatabaseSync): Router {
         code,
         title,
         targetUrl,
-        (b.badge || '').trim(),
-        (b.price_label || '').trim(),
+        asString(b.badge, 40),
+        asString(b.price_label, 40),
         Date.now()
       );
     const link = db.prepare('SELECT * FROM short_links WHERE id = ?').get(Number(ins.lastInsertRowid));
@@ -403,7 +507,7 @@ export function createStoreRouter(db: DatabaseSync): Router {
     });
   });
 
-  router.post('/public/store/:handle/lead', (req, res) => {
+  router.post('/public/store/:handle/lead', leadLimiter, (req, res) => {
     const handle = (req.params.handle || '').trim().toLowerCase();
     const profile = db
       .prepare('SELECT user_id FROM store_profiles WHERE LOWER(handle) = ?')
@@ -413,8 +517,15 @@ export function createStoreRouter(db: DatabaseSync): Router {
       return;
     }
 
-    const { name, contact, note } = req.body as { name?: string; contact?: string; note?: string };
-    if (!name?.trim() || !contact?.trim()) {
+    const body = req.body as Record<string, unknown>;
+    if (asString(body.website, 100).length > 0) {
+      res.status(400).json({ error: 'Yêu cầu không hợp lệ.' });
+      return;
+    }
+    const cleanName = asString(body.name, 120);
+    const cleanContact = asString(body.contact, 120);
+    const cleanNote = asString(body.note, 300);
+    if (!cleanName || !cleanContact) {
       res.status(400).json({ error: 'Vui lòng nhập tên và số Zalo hoặc Email.' });
       return;
     }
@@ -422,18 +533,12 @@ export function createStoreRouter(db: DatabaseSync): Router {
     db.prepare(
       `INSERT INTO store_leads (store_user_id, name, contact, note, source, created_at)
        VALUES (?, ?, ?, ?, 'bio_store', ?)`
-    ).run(
-      profile.user_id,
-      name.trim().slice(0, 120),
-      contact.trim().slice(0, 120),
-      (note || '').trim().slice(0, 300),
-      Date.now()
-    );
+    ).run(profile.user_id, cleanName, cleanContact, cleanNote, Date.now());
 
     res.status(201).json({ ok: true });
   });
 
-  router.post('/public/store/:handle/checkout', (req, res) => {
+  router.post('/public/store/:handle/checkout', storeCheckoutLimiter, (req, res) => {
     const handle = (req.params.handle || '').trim().toLowerCase();
     const profile = db
       .prepare('SELECT * FROM store_profiles WHERE LOWER(handle) = ?')
@@ -443,20 +548,19 @@ export function createStoreRouter(db: DatabaseSync): Router {
       return;
     }
 
-    const { productId, buyerName, buyerContact } = req.body as {
-      productId?: number;
-      buyerName?: string;
-      buyerContact?: string;
-    };
+    const body = req.body as Record<string, unknown>;
+    const productId = Number(body.productId);
+    const cleanBuyerName = asString(body.buyerName, 120);
+    const cleanBuyerContact = asString(body.buyerContact, 120);
     const product = db
       .prepare('SELECT * FROM store_products WHERE id = ? AND user_id = ? AND active = 1')
-      .get(Number(productId), profile.user_id) as unknown as StoreProductRow | undefined;
+      .get(productId, profile.user_id) as unknown as StoreProductRow | undefined;
 
     if (!product) {
       res.status(404).json({ error: 'Sản phẩm không tồn tại.' });
       return;
     }
-    if (!buyerName?.trim() || !buyerContact?.trim()) {
+    if (!cleanBuyerName || !cleanBuyerContact) {
       res.status(400).json({ error: 'Vui lòng nhập họ tên và Zalo/Email để nhận sản phẩm.' });
       return;
     }
@@ -478,8 +582,8 @@ export function createStoreRouter(db: DatabaseSync): Router {
         orderCode,
         profile.user_id,
         product.id,
-        buyerName.trim().slice(0, 120),
-        buyerContact.trim().slice(0, 120),
+        cleanBuyerName,
+        cleanBuyerContact,
         product.price_vnd,
         isFree ? 'paid' : 'pending',
         isFree ? now : null,
@@ -496,8 +600,8 @@ export function createStoreRouter(db: DatabaseSync): Router {
        VALUES (?, ?, ?, ?, 'checkout', ?)`
     ).run(
       profile.user_id,
-      buyerName.trim().slice(0, 120),
-      buyerContact.trim().slice(0, 120),
+      cleanBuyerName,
+      cleanBuyerContact,
       `Đặt mua: ${product.title} (${orderCode})`,
       now
     );
@@ -622,6 +726,10 @@ export function createStoreRouter(db: DatabaseSync): Router {
         res.status(404).json({ error: 'Gói tài nguyên số không tồn tại.' });
         return;
       }
+      res.setHeader(
+        'Content-Security-Policy',
+        "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:"
+      );
       res.setHeader('Content-Type', file.contentType);
       res.setHeader('Content-Disposition', `attachment; filename="${file.filename}"`);
       res.send(file.content);
@@ -630,9 +738,9 @@ export function createStoreRouter(db: DatabaseSync): Router {
     res.redirect(302, product.delivery_url);
   });
 
-  router.post('/public/store-orders/:orderCode/notify', (req, res) => {
+  router.post('/public/store-orders/:orderCode/notify', storeNotifyLimiter, (req, res) => {
     const code = (req.params.orderCode || '').toUpperCase();
-    const { payerNote } = req.body as { payerNote?: string };
+    const { payerNote } = req.body as { payerNote?: unknown };
     const order = db
       .prepare('SELECT * FROM store_orders WHERE UPPER(order_code) = ?')
       .get(code) as unknown as StoreOrderRow | undefined;
@@ -641,7 +749,7 @@ export function createStoreRouter(db: DatabaseSync): Router {
       return;
     }
     db.prepare('UPDATE store_orders SET payer_note = ? WHERE id = ?').run(
-      (payerNote || 'Đã chuyển khoản').trim().slice(0, 200),
+      asString(payerNote, 200) || 'Đã chuyển khoản',
       order.id
     );
     res.json({ ok: true });

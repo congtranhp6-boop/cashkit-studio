@@ -2,6 +2,7 @@ import { Router } from 'express';
 import type { DatabaseSync } from 'node:sqlite';
 import { requireAuth, type AuthedRequest } from '../auth.ts';
 import { getSettingsMap } from '../db.ts';
+import { asString, createRateLimiter } from '../security.ts';
 import { buildVietQrUrl, formatTransferMemoForBank, generateCode, getBankByBin } from '../vietqr.ts';
 
 export interface InvoiceItem {
@@ -32,6 +33,7 @@ interface InvoiceRow {
   due_date: string;
   status: 'unpaid' | 'notified' | 'paid';
   payer_note: string;
+  paid_source?: string;
   paid_at: number | null;
   created_at: number;
 }
@@ -56,6 +58,8 @@ function formatInvoice(row: InvoiceRow) {
   });
   return {
     ...row,
+    paid_source: row.paid_source || '',
+    paid_verified: row.paid_source === 'webhook',
     items,
     bank,
     transferMemo,
@@ -65,6 +69,13 @@ function formatInvoice(row: InvoiceRow) {
 
 export function createInvoiceRouter(db: DatabaseSync): Router {
   const router = Router();
+
+  const notifyLimiter = createRateLimiter({
+    windowMs: 10 * 60 * 1000,
+    max: 12,
+    keyPrefix: 'pub_inv_ntf',
+    message: 'Bạn gửi thông báo thanh toán quá nhiều lần, vui lòng thử lại sau.',
+  });
 
   router.get('/invoices', requireAuth, (req: AuthedRequest, res) => {
     const rows = db
@@ -91,30 +102,17 @@ export function createInvoiceRouter(db: DatabaseSync): Router {
       }
     }
 
-    const body = req.body as {
-      title?: string;
-      invoice_number?: string;
-      client_name?: string;
-      client_email?: string;
-      client_phone?: string;
-      items?: InvoiceItem[];
-      discount_pct?: number;
-      tax_pct?: number;
-      bank_bin?: string;
-      bank_account_no?: string;
-      bank_account_name?: string;
-      notes?: string;
-      due_date?: string;
-    };
+    const body = req.body as Record<string, unknown>;
 
-    const title = (body.title || '').trim();
-    const clientName = (body.client_name || '').trim();
-    const rawItems = Array.isArray(body.items) ? body.items : [];
+    const title = asString(body.title, 160);
+    const clientName = asString(body.client_name, 120);
+    const rawItems = Array.isArray(body.items) ? (body.items as Array<Record<string, unknown>>) : [];
     const items: InvoiceItem[] = rawItems
-      .filter((it) => it && String(it.name || '').trim())
+      .slice(0, 50)
+      .filter((it) => it && typeof it === 'object' && asString(it.name, 160))
       .map((it) => ({
-        name: String(it.name).trim(),
-        qty: Math.max(1, Number(it.qty) || 1),
+        name: asString(it.name, 160),
+        qty: Math.max(1, Math.min(10000, Number(it.qty) || 1)),
         unitPrice: Math.max(0, Math.round(Number(it.unitPrice) || 0)),
       }));
 
@@ -130,21 +128,18 @@ export function createInvoiceRouter(db: DatabaseSync): Router {
     const total = Math.round(afterDiscount * (1 + taxPct / 100));
 
     const settings = getSettingsMap(db);
-    const bankBin = (body.bank_bin || req.user!.bank_bin || settings.bank_bin || '970415').trim();
-    const bankAccountNo = (
-      body.bank_account_no ||
+    const bankBin = asString(body.bank_bin, 16) || req.user!.bank_bin || settings.bank_bin || '970415';
+    const bankAccountNo =
+      asString(body.bank_account_no, 32) ||
       req.user!.bank_account_no ||
       settings.bank_account_no ||
-      '100889091429'
-    ).trim();
+      '100889091429';
     const bankAccountName = (
-      body.bank_account_name ||
+      asString(body.bank_account_name, 80) ||
       req.user!.bank_account_name ||
       settings.bank_account_name ||
       req.user!.name
-    )
-      .trim()
-      .toUpperCase();
+    ).toUpperCase();
 
     let slug = generateCode('INV-', 6);
     while (db.prepare('SELECT id FROM invoices WHERE slug = ?').get(slug)) {
@@ -156,7 +151,8 @@ export function createInvoiceRouter(db: DatabaseSync): Router {
     }
 
     const invoiceNumber =
-      (body.invoice_number || '').trim() || `HD-${new Date().getFullYear()}-${Math.floor(100 + Math.random() * 900)}`;
+      asString(body.invoice_number, 40) ||
+      `HD-${new Date().getFullYear()}-${Math.floor(100 + Math.random() * 900)}`;
 
     const now = Date.now();
     const ins = db
@@ -172,8 +168,8 @@ export function createInvoiceRouter(db: DatabaseSync): Router {
         invoiceNumber,
         title,
         clientName,
-        (body.client_email || '').trim(),
-        (body.client_phone || '').trim(),
+        asString(body.client_email, 120),
+        asString(body.client_phone, 40),
         JSON.stringify(items),
         discountPct,
         taxPct,
@@ -182,8 +178,8 @@ export function createInvoiceRouter(db: DatabaseSync): Router {
         bankBin,
         bankAccountNo,
         bankAccountName,
-        (body.notes || '').trim(),
-        (body.due_date || '').trim(),
+        asString(body.notes, 600),
+        asString(body.due_date, 32),
         now
       );
 
@@ -195,11 +191,16 @@ export function createInvoiceRouter(db: DatabaseSync): Router {
 
   router.patch('/invoices/:id/status', requireAuth, (req: AuthedRequest, res) => {
     const id = Number(req.params.id);
-    const { status } = req.body as { status?: 'unpaid' | 'notified' | 'paid' };
-    if (!status || !['unpaid', 'notified', 'paid'].includes(status)) {
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'ID hóa đơn không hợp lệ.' });
+      return;
+    }
+    const body = req.body as { status?: unknown; confirmManual?: unknown };
+    if (body.status !== 'unpaid' && body.status !== 'paid') {
       res.status(400).json({ error: 'Trạng thái không hợp lệ.' });
       return;
     }
+    const status = body.status;
     const row = db
       .prepare('SELECT * FROM invoices WHERE id = ? AND user_id = ?')
       .get(id, req.user!.id) as unknown as InvoiceRow | undefined;
@@ -207,8 +208,23 @@ export function createInvoiceRouter(db: DatabaseSync): Router {
       res.status(404).json({ error: 'Không tìm thấy hóa đơn.' });
       return;
     }
-    db.prepare('UPDATE invoices SET status = ?, paid_at = ? WHERE id = ?').run(
+    if (row.paid_source === 'webhook') {
+      res.status(403).json({
+        error: 'Hóa đơn đã được xác thực thanh toán tự động qua ngân hàng, không thể chỉnh sửa thủ công.',
+      });
+      return;
+    }
+    if (status === 'paid' && row.status === 'unpaid' && body.confirmManual !== true) {
+      res.status(400).json({
+        error:
+          'Hóa đơn chưa có thông báo chuyển khoản từ khách hàng. Cần xác nhận đối soát thủ công (confirmManual) hoặc thanh toán qua VietQR Webhook.',
+      });
+      return;
+    }
+
+    db.prepare('UPDATE invoices SET status = ?, paid_source = ?, paid_at = ? WHERE id = ?').run(
       status,
+      status === 'paid' ? 'seller_manual' : '',
       status === 'paid' ? Date.now() : null,
       id
     );
@@ -256,9 +272,9 @@ export function createInvoiceRouter(db: DatabaseSync): Router {
     });
   });
 
-  router.post('/public/invoices/:slug/notify-paid', (req, res) => {
+  router.post('/public/invoices/:slug/notify-paid', notifyLimiter, (req, res) => {
     const slug = (req.params.slug || '').trim();
-    const { payerNote } = req.body as { payerNote?: string };
+    const { payerNote } = req.body as { payerNote?: unknown };
     const row = db
       .prepare('SELECT * FROM invoices WHERE UPPER(slug) = UPPER(?)')
       .get(slug) as unknown as InvoiceRow | undefined;
@@ -271,7 +287,7 @@ export function createInvoiceRouter(db: DatabaseSync): Router {
       return;
     }
     db.prepare(`UPDATE invoices SET status = 'notified', payer_note = ? WHERE id = ?`).run(
-      (payerNote || 'Khách hàng đã xác nhận chuyển khoản').trim().slice(0, 250),
+      asString(payerNote, 250) || 'Khách hàng đã xác nhận chuyển khoản',
       row.id
     );
     const updated = db.prepare('SELECT * FROM invoices WHERE id = ?').get(row.id) as unknown as InvoiceRow;

@@ -2,16 +2,24 @@ import { Router } from 'express';
 import type { DatabaseSync } from 'node:sqlite';
 import { requireAuth, type AuthedRequest } from '../auth.ts';
 import { getSetting } from '../db.ts';
+import { asString, createRateLimiter } from '../security.ts';
 
 const MIN_PAYOUT_VND = 200000;
 
 export function createAffiliateRouter(db: DatabaseSync): Router {
   const router = Router();
 
+  const refClickLimiter = createRateLimiter({
+    windowMs: 10 * 60 * 1000,
+    max: 15,
+    keyPrefix: 'pub_ref_click',
+    message: 'Quá nhiều yêu cầu ghi nhận lượt click, vui lòng thử lại sau.',
+  });
+
   // Public click attribution when a visitor opens /?ref=CODE
-  router.post('/public/ref-click', (req, res) => {
-    const { refCode } = req.body as { refCode?: string };
-    const clean = (refCode || '').trim().toUpperCase();
+  router.post('/public/ref-click', refClickLimiter, (req, res) => {
+    const { refCode } = req.body as { refCode?: unknown };
+    const clean = asString(refCode, 24).toUpperCase();
     if (!clean) {
       res.json({ ok: false });
       return;
@@ -132,9 +140,9 @@ export function createAffiliateRouter(db: DatabaseSync): Router {
       res.status(400).json({ error: 'Số tiền yêu cầu vượt quá số dư khả dụng.' });
       return;
     }
-    const cleanAcc = (bank_account_no || req.user!.bank_account_no || '').trim();
-    const cleanName = (bank_account_name || req.user!.bank_account_name || '').trim().toUpperCase();
-    const cleanBin = (bank_bin || req.user!.bank_bin || '970415').trim();
+    const cleanAcc = asString(bank_account_no, 32) || req.user!.bank_account_no || '';
+    const cleanName = (asString(bank_account_name, 80) || req.user!.bank_account_name || '').toUpperCase();
+    const cleanBin = asString(bank_bin, 16) || req.user!.bank_bin || '970415';
 
     if (!cleanAcc || !cleanName) {
       res.status(400).json({ error: 'Vui lòng nhập đầy đủ số tài khoản và tên chủ tài khoản nhận tiền.' });

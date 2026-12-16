@@ -8,6 +8,7 @@ import {
   type UserRow,
 } from '../auth.ts';
 import { getSetting, getSettingsMap } from '../db.ts';
+import { asString, createRateLimiter, getClientIp } from '../security.ts';
 import { buildVietQrUrl, formatTransferMemoForBank, generateCode, getBankByBin } from '../vietqr.ts';
 
 interface CouponRow {
@@ -52,12 +53,16 @@ interface InvoiceRowMin {
   status: string;
 }
 
-export function validateCouponCode(db: DatabaseSync, rawCode: string | undefined): {
+export function validateCouponCode(
+  db: DatabaseSync,
+  rawCode: unknown,
+  userId?: number
+): {
   valid: boolean;
   coupon?: CouponRow;
   error?: string;
 } {
-  const code = (rawCode || '').trim().toUpperCase();
+  const code = asString(rawCode, 40).toUpperCase();
   if (!code) return { valid: false, error: 'Vui lòng nhập mã giảm giá.' };
   const coupon = db
     .prepare('SELECT * FROM coupons WHERE UPPER(code) = ?')
@@ -70,6 +75,18 @@ export function validateCouponCode(db: DatabaseSync, rawCode: string | undefined
   }
   if (coupon.used_count >= coupon.max_uses) {
     return { valid: false, error: 'Mã giảm giá đã hết lượt sử dụng.' };
+  }
+  if (userId) {
+    const alreadyUsed = db
+      .prepare(
+        `SELECT id FROM saas_orders
+         WHERE user_id = ? AND UPPER(coupon_code) = ? AND status = 'paid'
+         LIMIT 1`
+      )
+      .get(userId, code);
+    if (alreadyUsed) {
+      return { valid: false, error: 'Mỗi tài khoản chỉ được sử dụng mã giảm giá này 1 lần.' };
+    }
   }
   return { valid: true, coupon };
 }
@@ -91,6 +108,34 @@ export function settleSaasOrder(
     if (order.status === 'paid') {
       db.exec('COMMIT');
       return { settled: false, alreadyPaid: true, order };
+    }
+    if (order.status === 'cancelled') {
+      db.exec('ROLLBACK');
+      return { settled: false, alreadyPaid: false };
+    }
+
+    if (order.coupon_code) {
+      const upperCoupon = order.coupon_code.toUpperCase();
+      const priorRedemption = db
+        .prepare(
+          `SELECT id FROM saas_orders
+           WHERE user_id = ? AND UPPER(coupon_code) = ? AND status = 'paid' AND id != ?
+           LIMIT 1`
+        )
+        .get(order.user_id, upperCoupon, order.id);
+      if (priorRedemption) {
+        db.exec('ROLLBACK');
+        return { settled: false, alreadyPaid: false };
+      }
+      const couponUpdate = db
+        .prepare(
+          'UPDATE coupons SET used_count = used_count + 1 WHERE UPPER(code) = ? AND active = 1 AND used_count < max_uses'
+        )
+        .run(upperCoupon);
+      if (couponUpdate.changes === 0) {
+        db.exec('ROLLBACK');
+        return { settled: false, alreadyPaid: false };
+      }
     }
 
     const now = Date.now();
@@ -122,32 +167,43 @@ export function settleSaasOrder(
         );
       }
 
-      if (order.coupon_code) {
-        db.prepare(
-          'UPDATE coupons SET used_count = used_count + 1 WHERE UPPER(code) = ?'
-        ).run(order.coupon_code.toUpperCase());
-      }
-
-      // Idempotent 35% (configurable) affiliate commission
+      // Idempotent 35% (configurable) affiliate commission with anti-self-referral guards
       if (user.referred_by_user_id && user.referred_by_user_id !== user.id && order.final_amount_vnd > 0) {
-        const pct = Math.max(
-          0,
-          Math.min(80, Number(getSetting(db, 'affiliate_commission_pct', '35')) || 35)
-        );
-        commissionVnd = Math.round((order.final_amount_vnd * pct) / 100);
-        db.prepare(
-          `INSERT OR IGNORE INTO affiliate_commissions
-           (referrer_user_id, referred_user_id, saas_order_id, order_amount_vnd, commission_pct, commission_vnd, status, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, 'approved', ?)`
-        ).run(
-          user.referred_by_user_id,
-          user.id,
-          order.id,
-          order.final_amount_vnd,
-          pct,
-          commissionVnd,
-          now
-        );
+        const referrer = db
+          .prepare('SELECT id, registered_ip_hash, bank_account_no FROM users WHERE id = ?')
+          .get(user.referred_by_user_id) as
+          | { id: number; registered_ip_hash: string; bank_account_no: string }
+          | undefined;
+
+        const sameIp =
+          Boolean(referrer?.registered_ip_hash) &&
+          Boolean(user.registered_ip_hash) &&
+          referrer!.registered_ip_hash === user.registered_ip_hash;
+        const sameBank =
+          Boolean(referrer?.bank_account_no?.trim()) &&
+          Boolean(user.bank_account_no?.trim()) &&
+          referrer!.bank_account_no.trim() === user.bank_account_no.trim();
+
+        if (referrer && !sameIp && !sameBank) {
+          const pct = Math.max(
+            0,
+            Math.min(80, Number(getSetting(db, 'affiliate_commission_pct', '35')) || 35)
+          );
+          commissionVnd = Math.round((order.final_amount_vnd * pct) / 100);
+          db.prepare(
+            `INSERT OR IGNORE INTO affiliate_commissions
+             (referrer_user_id, referred_user_id, saas_order_id, order_amount_vnd, commission_pct, commission_vnd, status, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, 'approved', ?)`
+          ).run(
+            user.referred_by_user_id,
+            user.id,
+            order.id,
+            order.final_amount_vnd,
+            pct,
+            commissionVnd,
+            now
+          );
+        }
       }
     }
 
@@ -257,10 +313,9 @@ export function processBankTransactions(
         .get(code) as unknown as InvoiceRowMin | undefined;
       if (inv && amount >= inv.total_vnd) {
         if (inv.status !== 'paid') {
-          db.prepare(`UPDATE invoices SET status = 'paid', paid_at = ? WHERE id = ?`).run(
-            Date.now(),
-            inv.id
-          );
+          db.prepare(
+            `UPDATE invoices SET status = 'paid', paid_source = 'webhook', paid_at = ? WHERE id = ?`
+          ).run(Date.now(), inv.id);
           matched.push({ type: 'invoice', code, status: 'settled', amount });
         } else {
           matched.push({ type: 'invoice', code, status: 'already_paid', amount });
@@ -274,6 +329,28 @@ export function processBankTransactions(
 
 export function createBillingRouter(db: DatabaseSync): Router {
   const router = Router();
+
+  const couponLimiter = createRateLimiter({
+    windowMs: 10 * 60 * 1000,
+    max: 12,
+    keyPrefix: 'bill_coupon',
+    keyFn: (req) => {
+      const uid = (req as AuthedRequest).user?.id;
+      return uid ? `u:${uid}` : `ip:${getClientIp(req)}`;
+    },
+    message: 'Bạn kiểm tra mã giảm giá quá nhiều lần, vui lòng thử lại sau ít phút.',
+  });
+
+  const checkoutLimiter = createRateLimiter({
+    windowMs: 10 * 60 * 1000,
+    max: 10,
+    keyPrefix: 'bill_checkout',
+    keyFn: (req) => {
+      const uid = (req as AuthedRequest).user?.id;
+      return uid ? `u:${uid}` : `ip:${getClientIp(req)}`;
+    },
+    message: 'Bạn tạo đơn nâng cấp quá nhanh, vui lòng thử lại sau ít phút.',
+  });
 
   router.get('/plans', (_req, res) => {
     const s = getSettingsMap(db);
@@ -300,9 +377,9 @@ export function createBillingRouter(db: DatabaseSync): Router {
     });
   });
 
-  router.post('/billing/validate-coupon', (req, res) => {
-    const { code, planTarget } = req.body as { code?: string; planTarget?: 'pro' | 'lifetime' };
-    const result = validateCouponCode(db, code);
+  router.post('/billing/validate-coupon', couponLimiter, (req: AuthedRequest, res) => {
+    const { code, planTarget } = req.body as { code?: unknown; planTarget?: unknown };
+    const result = validateCouponCode(db, code, req.user?.id);
     if (!result.valid || !result.coupon) {
       res.status(400).json({ error: result.error });
       return;
@@ -323,12 +400,23 @@ export function createBillingRouter(db: DatabaseSync): Router {
     });
   });
 
-  router.post('/billing/checkout', requireAuth, (req: AuthedRequest, res) => {
-    const { planTarget, couponCode } = req.body as {
-      planTarget?: 'pro' | 'lifetime';
-      couponCode?: string;
-    };
-    const target: 'pro' | 'lifetime' = planTarget === 'pro' ? 'pro' : 'lifetime';
+  router.post('/billing/checkout', requireAuth, checkoutLimiter, (req: AuthedRequest, res) => {
+    const body = req.body as { planTarget?: unknown; couponCode?: unknown };
+    if (
+      body.planTarget !== undefined &&
+      body.planTarget !== 'pro' &&
+      body.planTarget !== 'lifetime'
+    ) {
+      res.status(400).json({ error: 'Gói nâng cấp không hợp lệ.' });
+      return;
+    }
+    const target: 'pro' | 'lifetime' = body.planTarget === 'pro' ? 'pro' : 'lifetime';
+
+    if (req.user!.plan === 'lifetime' && target === 'lifetime') {
+      res.status(400).json({ error: 'Tài khoản của bạn đã sở hữu gói Founder Lifetime vĩnh viễn.' });
+      return;
+    }
+
     const s = getSettingsMap(db);
     const baseAmount =
       target === 'pro'
@@ -337,8 +425,9 @@ export function createBillingRouter(db: DatabaseSync): Router {
 
     let discountVnd = 0;
     let appliedCoupon: string | null = null;
-    if (couponCode && couponCode.trim()) {
-      const check = validateCouponCode(db, couponCode);
+    const rawCoupon = asString(body.couponCode, 40);
+    if (rawCoupon) {
+      const check = validateCouponCode(db, rawCoupon, req.user!.id);
       if (!check.valid || !check.coupon) {
         res.status(400).json({ error: check.error });
         return;
@@ -348,20 +437,79 @@ export function createBillingRouter(db: DatabaseSync): Router {
     }
 
     const finalAmount = Math.max(0, baseAmount - discountVnd);
+    const now = Date.now();
+    const bank = getBankByBin(s.bank_bin || '970415');
+
+    const formatCheckoutResponse = (orderRow: SaasOrderRow, reusedPending = false) => {
+      const transferMemo = formatTransferMemoForBank(bank.bin, orderRow.order_code);
+      const vietQrUrl = buildVietQrUrl({
+        bankBin: bank.bin,
+        accountNo: s.bank_account_no || '100889091429',
+        accountName: s.bank_account_name || 'TRAN THANH CONG',
+        amount: orderRow.final_amount_vnd,
+        memo: transferMemo,
+      });
+      return {
+        order: orderRow,
+        transferMemo,
+        vietQrUrl,
+        reusedPending,
+        bank: {
+          bin: bank.bin,
+          shortName: bank.shortName,
+          name: bank.name,
+          accountNo: s.bank_account_no || '100889091429',
+          accountName: s.bank_account_name || 'TRAN THANH CONG',
+        },
+      };
+    };
+
+    // Idempotent reuse of an unexpired matching pending order (prevents unlimited pending coupon orders)
+    const existingPending = db
+      .prepare(
+        `SELECT * FROM saas_orders
+         WHERE user_id = ?
+           AND status = 'pending'
+           AND plan_target = ?
+           AND UPPER(COALESCE(coupon_code, '')) = UPPER(?)
+           AND created_at > ?
+         ORDER BY created_at DESC
+         LIMIT 1`
+      )
+      .get(req.user!.id, target, appliedCoupon || '', now - 15 * 60 * 1000) as unknown as
+      | SaasOrderRow
+      | undefined;
+
+    if (existingPending && existingPending.final_amount_vnd === finalAmount) {
+      res.status(200).json(formatCheckoutResponse(existingPending, true));
+      return;
+    }
+
     let orderCode = generateCode('CKP', 7);
     while (db.prepare('SELECT id FROM saas_orders WHERE order_code = ?').get(orderCode)) {
       orderCode = generateCode('CKP', 7);
     }
 
-    const now = Date.now();
-    const ins = db
-      .prepare(
-        `INSERT INTO saas_orders
-         (order_code, user_id, plan_target, base_amount_vnd, discount_vnd, final_amount_vnd, coupon_code, payment_method, status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'vietqr', 'pending', ?)`
-      )
-      .run(orderCode, req.user!.id, target, baseAmount, discountVnd, finalAmount, appliedCoupon, now);
-    const orderId = Number(ins.lastInsertRowid);
+    let orderId = 0;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.prepare(
+        `UPDATE saas_orders SET status = 'cancelled' WHERE user_id = ? AND status = 'pending'`
+      ).run(req.user!.id);
+
+      const ins = db
+        .prepare(
+          `INSERT INTO saas_orders
+           (order_code, user_id, plan_target, base_amount_vnd, discount_vnd, final_amount_vnd, coupon_code, payment_method, status, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'vietqr', 'pending', ?)`
+        )
+        .run(orderCode, req.user!.id, target, baseAmount, discountVnd, finalAmount, appliedCoupon, now);
+      orderId = Number(ins.lastInsertRowid);
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
 
     // Free 100% coupon -> immediate activation
     if (finalAmount === 0) {
@@ -371,28 +519,8 @@ export function createBillingRouter(db: DatabaseSync): Router {
     const order = db
       .prepare('SELECT * FROM saas_orders WHERE id = ?')
       .get(orderId) as unknown as SaasOrderRow;
-    const bank = getBankByBin(s.bank_bin || '970415');
-    const transferMemo = formatTransferMemoForBank(bank.bin, order.order_code);
-    const vietQrUrl = buildVietQrUrl({
-      bankBin: bank.bin,
-      accountNo: s.bank_account_no || '100889091429',
-      accountName: s.bank_account_name || 'TRAN THANH CONG',
-      amount: order.final_amount_vnd,
-      memo: transferMemo,
-    });
 
-    res.status(201).json({
-      order,
-      transferMemo,
-      vietQrUrl,
-      bank: {
-        bin: bank.bin,
-        shortName: bank.shortName,
-        name: bank.name,
-        accountNo: s.bank_account_no || '100889091429',
-        accountName: s.bank_account_name || 'TRAN THANH CONG',
-      },
-    });
+    res.status(201).json(formatCheckoutResponse(order, false));
   });
 
   router.get('/billing/orders/:orderCode', requireAuth, (req: AuthedRequest, res) => {

@@ -159,10 +159,12 @@ export function AuthPage() {
               <input
                 type="password"
                 required
-                minLength={6}
+                minLength={mode === 'register' ? 8 : 6}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder="Tối thiểu 6 ký tự"
+                placeholder={
+                  mode === 'register' ? 'Tối thiểu 8 ký tự (gồm chữ & số)' : 'Nhập mật khẩu của bạn'
+                }
                 className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white focus:border-emerald-500 focus:outline-none"
               />
             </div>

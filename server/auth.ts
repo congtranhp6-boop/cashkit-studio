@@ -18,6 +18,8 @@ export interface UserRow {
   bank_bin: string;
   bank_account_no: string;
   bank_account_name: string;
+  token_version?: number;
+  registered_ip_hash?: string;
   created_at: number;
 }
 
@@ -37,6 +39,8 @@ export interface SafeUser {
   bank_bin: string;
   bank_account_no: string;
   bank_account_name: string;
+  token_version?: number;
+  registered_ip_hash?: string;
   created_at: number;
 }
 
@@ -45,19 +49,32 @@ export interface AuthedRequest extends Request {
 }
 
 export const SESSION_COOKIE = 'cashkit_session';
-const TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const SCRYPT_OPTS: crypto.ScryptOptions = {
+  N: 16384,
+  r: 8,
+  p: 1,
+  maxmem: 34 * 1024 * 1024,
+};
 
 export function hashPassword(password: string): string {
+  if (typeof password !== 'string' || password.length === 0 || password.length > 128) {
+    throw new Error('Invalid password length');
+  }
   const salt = crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64, SCRYPT_OPTS).toString('hex');
   return `${salt}:${derived}`;
 }
 
 export function verifyPassword(password: string, stored: string): boolean {
+  if (typeof password !== 'string' || password.length === 0 || password.length > 128) {
+    return false;
+  }
   const parts = stored.split(':');
   if (parts.length !== 2) return false;
   const [salt, expectedHex] = parts;
-  const derived = crypto.scryptSync(password, salt, 64);
+  if (!salt || !expectedHex) return false;
+  const derived = crypto.scryptSync(password, salt, 64, SCRYPT_OPTS);
   const expected = Buffer.from(expectedHex, 'hex');
   if (derived.length !== expected.length) return false;
   return crypto.timingSafeEqual(derived, expected);
@@ -93,12 +110,15 @@ function base64UrlDecode(input: string): string {
 export interface TokenPayload {
   uid: number;
   exp: number;
+  jti: string;
+  ver: number;
 }
 
-export function signToken(db: DatabaseSync, userId: number): string {
+export function signToken(db: DatabaseSync, userId: number, tokenVersion = 1): string {
   const header = base64UrlEncode(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
+  const jti = crypto.randomBytes(16).toString('hex');
   const payload = base64UrlEncode(
-    JSON.stringify({ uid: userId, exp: Date.now() + TOKEN_TTL_MS })
+    JSON.stringify({ uid: userId, exp: Date.now() + TOKEN_TTL_MS, jti, ver: tokenVersion })
   );
   const secret = getJwtSecret(db);
   const sig = crypto
@@ -109,9 +129,18 @@ export function signToken(db: DatabaseSync, userId: number): string {
 }
 
 export function verifyToken(db: DatabaseSync, token: string): TokenPayload | null {
+  if (typeof token !== 'string' || token.length === 0 || token.length > 1024) return null;
   const parts = token.split('.');
   if (parts.length !== 3) return null;
   const [header, payload, sig] = parts;
+
+  try {
+    const parsedHeader = JSON.parse(base64UrlDecode(header)) as { alg?: string };
+    if (parsedHeader.alg !== 'HS256') return null;
+  } catch {
+    return null;
+  }
+
   const secret = getJwtSecret(db);
   const expectedSig = base64UrlEncode(
     crypto.createHmac('sha256', secret).update(`${header}.${payload}`).digest()
@@ -123,12 +152,42 @@ export function verifyToken(db: DatabaseSync, token: string): TokenPayload | nul
   }
   try {
     const parsed = JSON.parse(base64UrlDecode(payload)) as TokenPayload;
-    if (typeof parsed.uid !== 'number' || typeof parsed.exp !== 'number') return null;
-    if (parsed.exp < Date.now()) return null;
+    if (
+      typeof parsed.uid !== 'number' ||
+      typeof parsed.exp !== 'number' ||
+      typeof parsed.jti !== 'string' ||
+      parsed.jti.length < 16
+    ) {
+      return null;
+    }
+    if (parsed.exp <= Date.now()) return null;
+    const revoked = db.prepare('SELECT 1 FROM revoked_tokens WHERE jti = ?').get(parsed.jti);
+    if (revoked) return null;
     return parsed;
   } catch {
     return null;
   }
+}
+
+export function extractRequestToken(req: Request): string | undefined {
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const bearer = authHeader.slice(7).trim();
+    if (bearer) return bearer;
+  }
+  const cookies = parseCookies(req.headers.cookie);
+  return cookies[SESSION_COOKIE];
+}
+
+export function revokeToken(db: DatabaseSync, token: string | undefined): void {
+  if (!token) return;
+  const verified = verifyToken(db, token);
+  if (!verified) return;
+  db.prepare('INSERT OR IGNORE INTO revoked_tokens (jti, expires_at) VALUES (?, ?)').run(
+    verified.jti,
+    verified.exp
+  );
+  db.prepare('DELETE FROM revoked_tokens WHERE expires_at < ?').run(Date.now());
 }
 
 export function parseCookies(cookieHeader: string | undefined): Record<string, string> {
@@ -160,17 +219,25 @@ export function setSessionCookie(res: Response, token: string): void {
     'SameSite=Lax',
     `Max-Age=${maxAgeSec}`,
   ];
-  if (isProd && process.env.COOKIE_SECURE === 'true') {
+  if (isProd && process.env.COOKIE_SECURE !== 'false') {
     parts.push('Secure');
   }
   res.setHeader('Set-Cookie', parts.join('; '));
 }
 
 export function clearSessionCookie(res: Response): void {
-  res.setHeader(
-    'Set-Cookie',
-    `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`
-  );
+  const isProd = process.env.NODE_ENV === 'production';
+  const parts = [
+    `${SESSION_COOKIE}=`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    'Max-Age=0',
+  ];
+  if (isProd && process.env.COOKIE_SECURE !== 'false') {
+    parts.push('Secure');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
 }
 
 export function isPaidPlan(user: Pick<UserRow, 'role' | 'plan' | 'plan_expires_at'>): boolean {
@@ -212,21 +279,14 @@ export function toSafeUser(row: UserRow): SafeUser {
 
 export function attachUser(db: DatabaseSync) {
   return (req: AuthedRequest, _res: Response, next: NextFunction) => {
-    const authHeader = req.headers.authorization;
-    let token: string | undefined;
-    if (authHeader && authHeader.startsWith('Bearer ')) {
-      token = authHeader.slice(7).trim();
-    } else {
-      const cookies = parseCookies(req.headers.cookie);
-      token = cookies[SESSION_COOKIE];
-    }
+    const token = extractRequestToken(req);
     if (token) {
       const verified = verifyToken(db, token);
       if (verified) {
         const row = db
           .prepare('SELECT * FROM users WHERE id = ?')
           .get(verified.uid) as unknown as UserRow | undefined;
-        if (row) {
+        if (row && (row.token_version ?? 1) === (verified.ver ?? 1)) {
           req.user = toSafeUser(row);
         }
       }

@@ -2,13 +2,14 @@ import { Router } from 'express';
 import type { DatabaseSync } from 'node:sqlite';
 import { requireAdmin, type AuthedRequest } from '../auth.ts';
 import { getSettingsMap, setSetting } from '../db.ts';
+import { asString } from '../security.ts';
 import { processBankTransactions, settleSaasOrder } from './billingRoutes.ts';
 
 export function createAdminRouter(db: DatabaseSync): Router {
   const router = Router();
   router.use(requireAdmin);
 
-  router.get('/admin/overview', (_req: AuthedRequest, res) => {
+  router.get('/overview', (_req: AuthedRequest, res) => {
     const thirtyDaysAgo = Date.now() - 30 * 24 * 60 * 60 * 1000;
 
     const revTotal = (
@@ -107,7 +108,7 @@ export function createAdminRouter(db: DatabaseSync): Router {
     });
   });
 
-  router.put('/admin/settings', (req, res) => {
+  router.put('/settings', (req, res) => {
     const allowedKeys = [
       'brand_name',
       'bank_bin',
@@ -136,7 +137,7 @@ export function createAdminRouter(db: DatabaseSync): Router {
     res.json({ ok: true });
   });
 
-  router.post('/admin/orders/:id/approve', (req, res) => {
+  router.post('/orders/:id/approve', (req, res) => {
     const id = Number(req.params.id);
     const result = settleSaasOrder(db, id, `ADMIN-MANUAL-${Date.now()}`);
     if (!result.settled && !result.alreadyPaid) {
@@ -146,9 +147,9 @@ export function createAdminRouter(db: DatabaseSync): Router {
     res.json({ ok: true, ...result });
   });
 
-  router.post('/admin/simulate-webhook', (req, res) => {
-    const { orderCode, amount } = req.body as { orderCode?: string; amount?: number };
-    const cleanCode = (orderCode || '').trim().toUpperCase().replace(/^SEVQR\s+/, '');
+  router.post('/simulate-webhook', (req, res) => {
+    const { orderCode, amount } = req.body as { orderCode?: unknown; amount?: unknown };
+    const cleanCode = asString(orderCode, 40).toUpperCase().replace(/^SEVQR\s+/, '');
     if (!cleanCode) {
       res.status(400).json({ error: 'Vui lòng nhập mã đơn hàng (CKP..., CKS... hoặc CKI...).' });
       return;
@@ -183,13 +184,13 @@ export function createAdminRouter(db: DatabaseSync): Router {
     res.json({ ok: true, simulatedAmount: resolvedAmount, matched });
   });
 
-  router.post('/admin/coupons', (req, res) => {
+  router.post('/coupons', (req, res) => {
     const { code, discount_pct, max_uses } = req.body as {
-      code?: string;
-      discount_pct?: number;
-      max_uses?: number;
+      code?: unknown;
+      discount_pct?: unknown;
+      max_uses?: unknown;
     };
-    const cleanCode = (code || '').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+    const cleanCode = asString(code, 32).toUpperCase().replace(/[^A-Z0-9_-]/g, '');
     const pct = Math.max(1, Math.min(100, Math.round(Number(discount_pct) || 20)));
     const maxUses = Math.max(1, Math.round(Number(max_uses) || 100));
     if (cleanCode.length < 3) {
@@ -210,38 +211,61 @@ export function createAdminRouter(db: DatabaseSync): Router {
     }
   });
 
-  router.patch('/admin/coupons/:id', (req, res) => {
+  router.patch('/coupons/:id', (req, res) => {
     const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'ID mã giảm giá không hợp lệ.' });
+      return;
+    }
     const { active } = req.body as { active?: number | boolean };
-    db.prepare('UPDATE coupons SET active = ? WHERE id = ?').run(active ? 1 : 0, id);
+    const info = db.prepare('UPDATE coupons SET active = ? WHERE id = ?').run(active ? 1 : 0, id);
+    if (info.changes === 0) {
+      res.status(404).json({ error: 'Không tìm thấy mã giảm giá.' });
+      return;
+    }
     res.json({ ok: true });
   });
 
-  router.put('/admin/users/:id/plan', (req, res) => {
+  router.put('/users/:id/plan', (req, res) => {
     const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'ID người dùng không hợp lệ.' });
+      return;
+    }
     const { plan } = req.body as { plan?: 'free' | 'pro' | 'lifetime' };
     if (!plan || !['free', 'pro', 'lifetime'].includes(plan)) {
       res.status(400).json({ error: 'Gói không hợp lệ.' });
       return;
     }
     const expires = plan === 'pro' ? Date.now() + 30 * 24 * 60 * 60 * 1000 : null;
-    db.prepare('UPDATE users SET plan = ?, plan_expires_at = ? WHERE id = ?').run(plan, expires, id);
+    const info = db
+      .prepare('UPDATE users SET plan = ?, plan_expires_at = ? WHERE id = ?')
+      .run(plan, expires, id);
+    if (info.changes === 0) {
+      res.status(404).json({ error: 'Không tìm thấy người dùng.' });
+      return;
+    }
     res.json({ ok: true });
   });
 
-  router.post('/admin/payouts/:id/process', (req, res) => {
+  router.post('/payouts/:id/process', (req, res) => {
     const id = Number(req.params.id);
-    const { status, note } = req.body as { status?: 'paid' | 'rejected'; note?: string };
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'ID yêu cầu rút tiền không hợp lệ.' });
+      return;
+    }
+    const { status, note } = req.body as { status?: 'paid' | 'rejected'; note?: unknown };
     if (!status || !['paid', 'rejected'].includes(status)) {
       res.status(400).json({ error: 'Trạng thái không hợp lệ.' });
       return;
     }
-    db.prepare('UPDATE affiliate_payouts SET status = ?, note = ?, processed_at = ? WHERE id = ?').run(
-      status,
-      (note || '').trim(),
-      Date.now(),
-      id
-    );
+    const info = db
+      .prepare('UPDATE affiliate_payouts SET status = ?, note = ?, processed_at = ? WHERE id = ?')
+      .run(status, asString(note, 250), Date.now(), id);
+    if (info.changes === 0) {
+      res.status(404).json({ error: 'Không tìm thấy yêu cầu rút tiền.' });
+      return;
+    }
     res.json({ ok: true });
   });
 

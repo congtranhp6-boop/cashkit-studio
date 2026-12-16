@@ -37,6 +37,8 @@ export function createDatabase(customPath?: string): DatabaseSync {
   }
 
   const db = new DatabaseSync(dbPath);
+  db.exec('PRAGMA busy_timeout = 5000;');
+  db.exec('PRAGMA synchronous = NORMAL;');
   if (dbPath !== ':memory:') {
     db.exec('PRAGMA journal_mode = WAL;');
   }
@@ -63,6 +65,8 @@ export function createDatabase(customPath?: string): DatabaseSync {
       bank_bin TEXT NOT NULL DEFAULT '970415',
       bank_account_no TEXT NOT NULL DEFAULT '',
       bank_account_name TEXT NOT NULL DEFAULT '',
+      token_version INTEGER NOT NULL DEFAULT 1,
+      registered_ip_hash TEXT NOT NULL DEFAULT '',
       created_at INTEGER NOT NULL
     );
 
@@ -140,6 +144,7 @@ export function createDatabase(customPath?: string): DatabaseSync {
       due_date TEXT NOT NULL DEFAULT '',
       status TEXT NOT NULL DEFAULT 'unpaid',
       payer_note TEXT NOT NULL DEFAULT '',
+      paid_source TEXT NOT NULL DEFAULT '',
       paid_at INTEGER,
       created_at INTEGER NOT NULL
     );
@@ -250,6 +255,11 @@ export function createDatabase(customPath?: string): DatabaseSync {
       created_at INTEGER NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS revoked_tokens (
+      jti TEXT PRIMARY KEY,
+      expires_at INTEGER NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_saas_orders_user ON saas_orders(user_id);
     CREATE INDEX IF NOT EXISTS idx_saas_orders_code ON saas_orders(order_code);
     CREATE INDEX IF NOT EXISTS idx_invoices_user ON invoices(user_id);
@@ -258,10 +268,31 @@ export function createDatabase(customPath?: string): DatabaseSync {
     CREATE INDEX IF NOT EXISTS idx_short_links_user ON short_links(user_id);
     CREATE INDEX IF NOT EXISTS idx_link_clicks_link ON link_clicks(link_id, ip_hash);
     CREATE INDEX IF NOT EXISTS idx_copy_gen_user ON copy_generations(user_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_revoked_tokens_exp ON revoked_tokens(expires_at);
   `);
 
+  runMigrations(db);
   seedInitialData(db);
   return db;
+}
+
+function runMigrations(db: DatabaseSync): void {
+  const userCols = new Set(
+    (db.prepare('PRAGMA table_info(users)').all() as Array<{ name: string }>).map((c) => c.name)
+  );
+  if (!userCols.has('token_version')) {
+    db.exec('ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1;');
+  }
+  if (!userCols.has('registered_ip_hash')) {
+    db.exec("ALTER TABLE users ADD COLUMN registered_ip_hash TEXT NOT NULL DEFAULT '';");
+  }
+
+  const invoiceCols = new Set(
+    (db.prepare('PRAGMA table_info(invoices)').all() as Array<{ name: string }>).map((c) => c.name)
+  );
+  if (!invoiceCols.has('paid_source')) {
+    db.exec("ALTER TABLE invoices ADD COLUMN paid_source TEXT NOT NULL DEFAULT '';");
+  }
 }
 
 function seedInitialData(db: DatabaseSync): void {
@@ -298,11 +329,24 @@ function seedInitialData(db: DatabaseSync): void {
     db.prepare(`UPDATE invoices SET bank_bin = '970415', bank_account_no = '100889091429', bank_account_name = 'TRAN THANH CONG' WHERE bank_account_no = '786898989'`).run();
   }
 
+  // Purge disposable test spam accounts (cascades via foreign_keys = ON) & prune expired revoked tokens
+  db.prepare(
+    `DELETE FROM users
+     WHERE role != 'admin'
+       AND (
+         LOWER(email) LIKE '%@mailinator.com'
+         OR LOWER(email) LIKE '%@yopmail.com'
+         OR LOWER(email) LIKE '%@guerrillamail.com'
+         OR LOWER(email) LIKE '%@sharklasers.com'
+       )`
+  ).run();
+  db.prepare('DELETE FROM revoked_tokens WHERE expires_at < ?').run(Date.now());
+
   // Always sync Admin password from ADMIN_PASSWORD env var if provided (secure for public GitHub repos)
   const envAdminPassword = process.env.ADMIN_PASSWORD?.trim();
   const userCount = (db.prepare('SELECT COUNT(*) as c FROM users').get() as { c: number }).c;
   if (userCount > 0) {
-    if (envAdminPassword && envAdminPassword.length >= 6) {
+    if (envAdminPassword && envAdminPassword.length >= 8 && envAdminPassword.length <= 128) {
       db.prepare(`UPDATE users SET password_hash = ? WHERE email = 'admin@cashkit.vn'`).run(
         hashPassword(envAdminPassword)
       );

@@ -5,13 +5,21 @@ import type { AddressInfo } from 'node:net';
 import { createDatabase, getSetting } from '../server/db.ts';
 import { createApp } from '../server/app.ts';
 
-describe('CashKit Studio End-to-End API, Paywall, Webhook & Affiliate Suite', () => {
+function extractSessionToken(headers: Headers): string {
+  const cookieHeader = headers.get('set-cookie') || '';
+  const match = cookieHeader.match(/cashkit_session=([^;]+)/);
+  return match ? decodeURIComponent(match[1]) : '';
+}
+
+describe('CashKit Studio End-to-End API, Paywall, Webhook, Affiliate & Security Suite', () => {
   const db = createDatabase(':memory:');
   const app = createApp(db);
   let server: Server;
   let baseUrl = '';
   let webhookSecret = '';
   let newUserToken = '';
+  let adminToken = '';
+  let userAToken = '';
   let saasOrderCode = '';
   let storeOrderCode = '';
 
@@ -33,15 +41,28 @@ describe('CashKit Studio End-to-End API, Paywall, Webhook & Affiliate Suite', ()
 
   async function api(
     path: string,
-    opts: { method?: string; token?: string; headers?: Record<string, string>; body?: unknown } = {}
+    opts: {
+      method?: string;
+      token?: string;
+      headers?: Record<string, string>;
+      body?: unknown;
+      rawBody?: string;
+    } = {}
   ) {
     const headers: Record<string, string> = { ...(opts.headers || {}) };
     if (opts.token) headers.Authorization = `Bearer ${opts.token}`;
-    if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
+    if (opts.body !== undefined || opts.rawBody !== undefined) {
+      headers['Content-Type'] = headers['Content-Type'] || 'application/json';
+    }
     const res = await fetch(`${baseUrl}${path}`, {
       method: opts.method || 'GET',
       headers,
-      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+      body:
+        opts.rawBody !== undefined
+          ? opts.rawBody
+          : opts.body !== undefined
+          ? JSON.stringify(opts.body)
+          : undefined,
       redirect: 'manual',
     });
     const text = await res.text();
@@ -78,7 +99,7 @@ describe('CashKit Studio End-to-End API, Paywall, Webhook & Affiliate Suite', ()
     }
   });
 
-  it('2. Registers new user with affiliate refCode=CASHKIT attribution', async () => {
+  it('2. Registers new user with affiliate refCode=CASHKIT attribution & HttpOnly session cookie (no JSON token leak)', async () => {
     const reg = await api('/api/auth/register', {
       method: 'POST',
       body: {
@@ -90,8 +111,9 @@ describe('CashKit Studio End-to-End API, Paywall, Webhook & Affiliate Suite', ()
       },
     });
     assert.equal(reg.status, 201);
-    newUserToken = String(reg.json.token);
-    assert.ok(newUserToken.length > 20);
+    assert.equal(reg.json.token, undefined, 'JWT MUST NOT be leaked in JSON body');
+    newUserToken = extractSessionToken(reg.headers);
+    assert.ok(newUserToken.length > 20, 'Should issue HttpOnly cashkit_session cookie');
     const user = reg.json.user as Record<string, unknown>;
     assert.equal(user.plan, 'free');
     assert.equal(user.isPaid, false);
@@ -99,7 +121,6 @@ describe('CashKit Studio End-to-End API, Paywall, Webhook & Affiliate Suite', ()
   });
 
   it('3. Enforces Free-tier paywall (402 PLAN_LIMIT_REACHED after 3 invoices & 1 product)', async () => {
-    // Create 3 invoices -> all should succeed (201)
     for (let i = 1; i <= 3; i++) {
       const r = await api('/api/invoices', {
         method: 'POST',
@@ -113,7 +134,6 @@ describe('CashKit Studio End-to-End API, Paywall, Webhook & Affiliate Suite', ()
       assert.equal(r.status, 201);
     }
 
-    // 4th invoice MUST hit 402 paywall
     const fourth = await api('/api/invoices', {
       method: 'POST',
       token: newUserToken,
@@ -126,7 +146,6 @@ describe('CashKit Studio End-to-End API, Paywall, Webhook & Affiliate Suite', ()
     assert.equal(fourth.status, 402);
     assert.equal(fourth.json.code, 'PLAN_LIMIT_REACHED');
 
-    // Store product: 1st succeeds, 2nd hits 402 paywall
     const p1 = await api('/api/store/products', {
       method: 'POST',
       token: newUserToken,
@@ -146,6 +165,7 @@ describe('CashKit Studio End-to-End API, Paywall, Webhook & Affiliate Suite', ()
   it('4. Validates LAUNCH50 coupon (50% off) & creates VietQR SaaS checkout order', async () => {
     const val = await api('/api/billing/validate-coupon', {
       method: 'POST',
+      token: newUserToken,
       body: { code: 'LAUNCH50', planTarget: 'lifetime' },
     });
     assert.equal(val.status, 200);
@@ -168,7 +188,6 @@ describe('CashKit Studio End-to-End API, Paywall, Webhook & Affiliate Suite', ()
     assert.ok(String(checkout.json.vietQrUrl).includes('bank=VietinBank'));
     assert.ok(String(checkout.json.vietQrUrl).includes('SEVQR'));
 
-    // Also verify seeded public invoice uses SePay QR + SEVQR transferMemo
     const pubInv = await api('/api/public/invoices/INV-DEMO-01');
     assert.equal(pubInv.status, 200);
     const invObj = pubInv.json.invoice as Record<string, unknown>;
@@ -178,7 +197,6 @@ describe('CashKit Studio End-to-End API, Paywall, Webhook & Affiliate Suite', ()
   });
 
   it('5. Rejects bad webhook secret (401), processes SePay webhook idempotently, unlocks plan & credits 35% affiliate commission', async () => {
-    // Bad secret -> 401
     const bad = await api('/api/webhooks/bank', {
       method: 'POST',
       headers: { Authorization: 'Apikey wrong-secret' },
@@ -186,7 +204,6 @@ describe('CashKit Studio End-to-End API, Paywall, Webhook & Affiliate Suite', ()
     });
     assert.equal(bad.status, 401);
 
-    // Valid SePay webhook
     const ok = await api('/api/webhooks/bank', {
       method: 'POST',
       headers: { Authorization: `Apikey ${webhookSecret}` },
@@ -204,7 +221,6 @@ describe('CashKit Studio End-to-End API, Paywall, Webhook & Affiliate Suite', ()
     assert.equal(matched.length, 1);
     assert.equal(matched[0].status, 'settled');
 
-    // Replay same webhook -> idempotent (already_paid, no double commission)
     const replay = await api('/api/webhooks/bank', {
       method: 'POST',
       headers: { Authorization: `Apikey ${webhookSecret}` },
@@ -219,7 +235,6 @@ describe('CashKit Studio End-to-End API, Paywall, Webhook & Affiliate Suite', ()
     assert.equal(replay.status, 200);
     assert.equal((replay.json.matched as Array<Record<string, unknown>>)[0].status, 'already_paid');
 
-    // User is now lifetime -> 4th invoice succeeds!
     const me = await api('/api/auth/me', { token: newUserToken });
     assert.equal((me.json.user as Record<string, unknown>).plan, 'lifetime');
     assert.equal((me.json.user as Record<string, unknown>).isPaid, true);
@@ -235,13 +250,14 @@ describe('CashKit Studio End-to-End API, Paywall, Webhook & Affiliate Suite', ()
     });
     assert.equal(fourthUnlocked.status, 201);
 
-    // Verify Admin (referrer) received exact 35% of 249500 = 87325 VND
     const adminLogin = await api('/api/auth/login', {
       method: 'POST',
       body: { email: 'admin@cashkit.vn', password: 'Admin@123456' },
     });
     assert.equal(adminLogin.status, 200);
-    const adminToken = String(adminLogin.json.token);
+    assert.equal(adminLogin.json.token, undefined, 'Login MUST NOT leak JWT in JSON body');
+    adminToken = extractSessionToken(adminLogin.headers);
+    assert.ok(adminToken.length > 20);
 
     const aff = await api('/api/affiliate/dashboard', { token: adminToken });
     assert.equal(aff.status, 200);
@@ -275,14 +291,12 @@ describe('CashKit Studio End-to-End API, Paywall, Webhook & Affiliate Suite', ()
     assert.ok(String(checkout.json.vietQrUrl).includes('SEVQR'));
     assert.equal(checkout.json.delivery, null, 'Delivery MUST be null before payment');
 
-    // Poll before payment -> still null & download endpoint MUST return 402
     const beforePay = await api(`/api/public/store-orders/${storeOrderCode}`);
     assert.equal(beforePay.status, 200);
     assert.equal(beforePay.json.delivery, null);
     const blockedDl = await api(`/api/public/store-orders/${storeOrderCode}/download`);
     assert.equal(blockedDl.status, 402);
 
-    // Fire SePay webhook for CKS order
     const wh = await api('/api/webhooks/bank', {
       method: 'POST',
       headers: { Authorization: `Apikey ${webhookSecret}` },
@@ -295,7 +309,6 @@ describe('CashKit Studio End-to-End API, Paywall, Webhook & Affiliate Suite', ()
     assert.equal(wh.status, 200);
     assert.equal((wh.json.matched as Array<Record<string, unknown>>)[0].type, 'store_order');
 
-    // Poll after payment -> delivery unlocked & downloadable file streams cleanly!
     const afterPay = await api(`/api/public/store-orders/${storeOrderCode}`);
     assert.equal(afterPay.status, 200);
     const delivery = afterPay.json.delivery as { url: string; note: string };
@@ -339,5 +352,285 @@ describe('CashKit Studio End-to-End API, Paywall, Webhook & Affiliate Suite', ()
     const result = gen.json.result as { engine: string; variants: Array<Record<string, unknown>> };
     assert.equal(result.engine, 'builtin');
     assert.equal(result.variants.length, 3);
+  });
+
+  it('9. Security headers & malformed / type-confusion fuzz payloads never return 500', async () => {
+    const health = await api('/api/health');
+    assert.ok(health.headers.get('content-security-policy')?.includes("default-src 'self'"));
+    assert.ok(health.headers.get('strict-transport-security')?.includes('max-age=31536000'));
+    assert.equal(health.headers.get('x-frame-options'), 'DENY');
+    assert.equal(health.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(health.headers.get('referrer-policy'), 'strict-origin-when-cross-origin');
+
+    const badJson = await api('/api/auth/login', { method: 'POST', rawBody: '{broken-json' });
+    assert.equal(badJson.status, 400);
+
+    const arrLogin = await api('/api/auth/login', { method: 'POST', body: [1, 2, 3] });
+    assert.equal(arrLogin.status, 400);
+
+    const arrReg = await api('/api/auth/register', { method: 'POST', body: [1, 2, 3] });
+    assert.equal(arrReg.status, 400);
+
+    const fuzzLogin = await api('/api/auth/login', {
+      method: 'POST',
+      body: { email: ['a@b.com'], password: 12345678 },
+    });
+    assert.equal(fuzzLogin.status, 400);
+
+    const fuzzReg = await api('/api/auth/register', {
+      method: 'POST',
+      body: { email: { nested: true }, password: ['Pass1234'], name: 9999 },
+    });
+    assert.equal(fuzzReg.status, 400);
+
+    const longPwLogin = await api('/api/auth/login', {
+      method: 'POST',
+      body: { email: 'nonexistent.fuzz@cashkit.vn', password: 'A'.repeat(500) + '1' },
+    });
+    assert.equal(longPwLogin.status, 401);
+
+    const longPwReg = await api('/api/auth/register', {
+      method: 'POST',
+      body: {
+        email: 'longpw@cashkit.vn',
+        password: 'A'.repeat(500) + '1',
+        name: 'Long Password',
+      },
+    });
+    assert.equal(longPwReg.status, 400);
+  });
+
+  it('10. Blocks disposable emails, weak passwords & reserved handle takeover (admin/support)', async () => {
+    const mailinator = await api('/api/auth/register', {
+      method: 'POST',
+      body: { email: 'spam@mailinator.com', password: 'Password123', name: 'Spammer' },
+    });
+    assert.equal(mailinator.status, 400);
+
+    const shortPw = await api('/api/auth/register', {
+      method: 'POST',
+      body: { email: 'weak1@cashkit.vn', password: '123456', name: 'Weak One' },
+    });
+    assert.equal(shortPw.status, 400);
+
+    const lettersOnly = await api('/api/auth/register', {
+      method: 'POST',
+      body: { email: 'weak2@cashkit.vn', password: 'onlyletters', name: 'Weak Two' },
+    });
+    assert.equal(lettersOnly.status, 400);
+
+    const reservedReg = await api('/api/auth/register', {
+      method: 'POST',
+      body: {
+        email: 'impostor@cashkit.vn',
+        password: 'Password123',
+        name: 'Fake Admin',
+        handle: 'admin',
+      },
+    });
+    assert.equal(reservedReg.status, 400);
+
+    const takeAdmin = await api('/api/store/profile', {
+      method: 'PUT',
+      token: newUserToken,
+      body: { handle: 'admin' },
+    });
+    assert.equal(takeAdmin.status, 400);
+
+    const takeSupport = await api('/api/store/profile', {
+      method: 'PUT',
+      token: newUserToken,
+      body: { handle: 'support' },
+    });
+    assert.equal(takeSupport.status, 400);
+  });
+
+  it('11. Fixes Store GET routes (200 for normal users), unknown API 404 (not 403), and keeps /api/admin locked (403/200)', async () => {
+    for (const path of [
+      '/api/store/profile',
+      '/api/store/products',
+      '/api/store/links',
+      '/api/store/orders',
+      '/api/store/leads',
+    ]) {
+      const r = await api(path, { token: newUserToken });
+      assert.equal(r.status, 200, `${path} MUST return 200 for authenticated user`);
+    }
+
+    const unknown = await api('/api/unknown-route-check', { token: newUserToken });
+    assert.equal(unknown.status, 404, 'Unknown /api route MUST return 404, NOT 403');
+
+    const adminDenied = await api('/api/admin/overview', { token: newUserToken });
+    assert.equal(adminDenied.status, 403);
+
+    const adminOk = await api('/api/admin/overview', { token: adminToken });
+    assert.equal(adminOk.status, 200);
+  });
+
+  it('12. Blocks self-referral affiliate farming from the same IP', async () => {
+    const regA = await api('/api/auth/register', {
+      method: 'POST',
+      body: {
+        email: 'selfref.a@cashkit.vn',
+        password: 'Password123',
+        name: 'Self Ref A',
+        handle: 'selfrefa',
+      },
+    });
+    assert.equal(regA.status, 201);
+    userAToken = extractSessionToken(regA.headers);
+    const refCodeA = String((regA.json.user as Record<string, unknown>).ref_code);
+    assert.ok(refCodeA.length >= 4);
+
+    const regB = await api('/api/auth/register', {
+      method: 'POST',
+      body: {
+        email: 'selfref.b@cashkit.vn',
+        password: 'Password123',
+        name: 'Self Ref B',
+        handle: 'selfrefb',
+        refCode: refCodeA,
+      },
+    });
+    assert.equal(regB.status, 400, 'Self-referral from the same IP MUST be rejected with 400');
+  });
+
+  it('13. Enforces single-use coupon per user, idempotent pending checkout, 404 on missing preset delete & invoice manual guard', async () => {
+    // newUserToken already paid with LAUNCH50 in Tests 4 & 5 -> cannot reuse LAUNCH50
+    const reuseVal = await api('/api/billing/validate-coupon', {
+      method: 'POST',
+      token: newUserToken,
+      body: { code: 'LAUNCH50', planTarget: 'pro' },
+    });
+    assert.equal(reuseVal.status, 400);
+
+    const reuseCheckout = await api('/api/billing/checkout', {
+      method: 'POST',
+      token: newUserToken,
+      body: { planTarget: 'pro', couponCode: 'LAUNCH50' },
+    });
+    assert.equal(reuseCheckout.status, 400);
+
+    // Free User A calling checkout twice with LAUNCH50 gets the exact same pending order (idempotent, no unlimited pending orders)
+    const co1 = await api('/api/billing/checkout', {
+      method: 'POST',
+      token: userAToken,
+      body: { planTarget: 'lifetime', couponCode: 'LAUNCH50' },
+    });
+    assert.equal(co1.status, 201);
+    const co2 = await api('/api/billing/checkout', {
+      method: 'POST',
+      token: userAToken,
+      body: { planTarget: 'lifetime', couponCode: 'LAUNCH50' },
+    });
+    assert.equal(co2.status, 200);
+    assert.equal(co2.json.reusedPending, true);
+    assert.equal(
+      (co2.json.order as Record<string, unknown>).order_code,
+      (co1.json.order as Record<string, unknown>).order_code
+    );
+
+    // Missing studio preset delete -> 404 (not 200)
+    const delMissing = await api('/api/studio/presets/999999', {
+      method: 'DELETE',
+      token: newUserToken,
+    });
+    assert.equal(delMissing.status, 404);
+
+    // Invoice manual status guard & webhook lock
+    const invCreate = await api('/api/invoices', {
+      method: 'POST',
+      token: newUserToken,
+      body: {
+        title: 'Hóa đơn kiểm tra trạng thái',
+        client_name: 'Khách Kiểm Thử',
+        items: [{ name: 'Gói Audit', qty: 1, unitPrice: 300000 }],
+      },
+    });
+    assert.equal(invCreate.status, 201);
+    const inv = invCreate.json.invoice as { id: number; payment_code: string };
+
+    const rawPatch = await api(`/api/invoices/${inv.id}/status`, {
+      method: 'PATCH',
+      token: newUserToken,
+      body: { status: 'paid' },
+    });
+    assert.equal(rawPatch.status, 400, 'Raw PATCH paid on unpaid invoice without confirmManual must fail');
+
+    const manualPatch = await api(`/api/invoices/${inv.id}/status`, {
+      method: 'PATCH',
+      token: newUserToken,
+      body: { status: 'paid', confirmManual: true },
+    });
+    assert.equal(manualPatch.status, 200);
+    assert.equal((manualPatch.json.invoice as Record<string, unknown>).paid_verified, false);
+    assert.equal((manualPatch.json.invoice as Record<string, unknown>).paid_source, 'seller_manual');
+
+    // Webhook-verified invoice cannot be tampered with via PATCH
+    const inv2Create = await api('/api/invoices', {
+      method: 'POST',
+      token: newUserToken,
+      body: {
+        title: 'Hóa đơn Webhook',
+        client_name: 'Khách Bank',
+        items: [{ name: 'Dịch vụ Bank', qty: 1, unitPrice: 150000 }],
+      },
+    });
+    assert.equal(inv2Create.status, 201);
+    const inv2 = inv2Create.json.invoice as { id: number; payment_code: string };
+
+    const invWh = await api('/api/webhooks/bank', {
+      method: 'POST',
+      headers: { Authorization: `Apikey ${webhookSecret}` },
+      body: {
+        transferType: 'in',
+        transferAmount: 150000,
+        content: `SEVQR ${inv2.payment_code}`,
+      },
+    });
+    assert.equal(invWh.status, 200);
+
+    const tamperWebhookInv = await api(`/api/invoices/${inv2.id}/status`, {
+      method: 'PATCH',
+      token: newUserToken,
+      body: { status: 'unpaid' },
+    });
+    assert.equal(tamperWebhookInv.status, 403);
+  });
+
+  it('14. Revokes JWT server-side immediately on POST /api/auth/logout', async () => {
+    const login = await api('/api/auth/login', {
+      method: 'POST',
+      body: { email: 'seller@cashkit.vn', password: 'Seller@123456' },
+    });
+    assert.equal(login.status, 200);
+    const sellerToken = extractSessionToken(login.headers);
+    assert.ok(sellerToken.length > 20);
+
+    const beforeLogout = await api('/api/invoices', { token: sellerToken });
+    assert.equal(beforeLogout.status, 200);
+
+    const logout = await api('/api/auth/logout', { method: 'POST', token: sellerToken });
+    assert.equal(logout.status, 200);
+
+    const afterLogout = await api('/api/invoices', { token: sellerToken });
+    assert.equal(afterLogout.status, 401, 'Logged-out JWT MUST be rejected server-side');
+  });
+
+  it('15. Enforces brute-force login lockout (429 + Retry-After after 5 failed attempts)', async () => {
+    for (let i = 1; i <= 5; i++) {
+      const attempt = await api('/api/auth/login', {
+        method: 'POST',
+        body: { email: 'seller@cashkit.vn', password: `WrongPass${i}!` },
+      });
+      assert.equal(attempt.status, 401, `Attempt ${i} should return 401`);
+    }
+
+    const sixth = await api('/api/auth/login', {
+      method: 'POST',
+      body: { email: 'seller@cashkit.vn', password: 'Seller@123456' },
+    });
+    assert.equal(sixth.status, 429, '6th attempt MUST be locked out with 429');
+    assert.ok(Number(sixth.headers.get('retry-after')) > 0, 'Should set Retry-After header');
   });
 });
