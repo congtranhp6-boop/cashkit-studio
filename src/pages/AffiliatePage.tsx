@@ -49,7 +49,7 @@ export function AffiliatePage() {
   const { user } = useAuth();
   const [data, setData] = useState<AffiliateData | null>(null);
   const [copied, setCopied] = useState(false);
-  const [bankBin, setBankBin] = useState(user?.bank_bin || '970422');
+  const [bankBin, setBankBin] = useState(user?.bank_bin || '970415');
   const [bankAcc, setBankAcc] = useState(user?.bank_account_no || '');
   const [bankName, setBankName] = useState(user?.bank_account_name || '');
   const [amount, setAmount] = useState('');

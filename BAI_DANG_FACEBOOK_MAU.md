@@ -1,6 +1,6 @@
 # Bộ 5 Bài Đăng Facebook Kéo Khách & Ra Đơn Ngay Cho CashKit Studio
 
-> **Cách dùng:** Copy 1 trong 5 mẫu bên dưới, thay `[LINK_WEB_CUA_BAN]` bằng link public (`https://...trycloudflare.com` hoặc `https://cashkit-studio.onrender.com` sau khi deploy Render).
+> **Cách dùng:** Copy 1 trong 5 mẫu bên dưới, thay `https://cashkit-studio.onrender.com` bằng link public (`https://...trycloudflare.com` hoặc `https://cashkit-studio.onrender.com` sau khi deploy Render).
 > **Mẹo cực quan trọng để Facebook không bóp tương tác:** Đăng bài **KHÔNG gắn link trong nội dung bài viết** — hãy thả link ở **Bình Luận Đầu Tiên** kèm dòng *"Link dùng miễn phí mình ghim ở đây cho anh em nhé 👇"*.
 
 ---
@@ -18,8 +18,8 @@
 > *(Ai muốn mở khóa xuất 50 ảnh 2K cùng lúc nhập mã **LAUNCH50** giảm hẳn 50% gói dùng trọn đời!)*
 
 **Bình luận 1:**
-> Link dùng miễn phí đây ạ: `[LINK_WEB_CUA_BAN]`
-> Kho tài liệu + Bảng tính giá vốn Shopee ở đây: `[LINK_WEB_CUA_BAN]/u/cashkit`
+> Link dùng miễn phí đây ạ: `https://cashkit-studio.onrender.com`
+> Kho tài liệu + Bảng tính giá vốn Shopee ở đây: `https://cashkit-studio.onrender.com/u/cashkit`
 > Cần hỗ trợ cứ nhắn thẳng Facebook mình nhé!
 
 ---
@@ -36,7 +36,7 @@
 > Ai lấy bản Checklist miễn phí cứ vào thẳng link ở bình luận đầu tiên bấm **"Nhận Miễn Phí"** là tải về máy ngay lập tức nhé! 👇
 
 **Bình luận 1:**
-> Link tải bản miễn phí & xem 2 bộ tài liệu ở đây nhé cả nhà: `[LINK_WEB_CUA_BAN]/u/cashkit`
+> Link tải bản miễn phí & xem 2 bộ tài liệu ở đây nhé cả nhà: `https://cashkit-studio.onrender.com/u/cashkit`
 
 ---
 
@@ -50,8 +50,8 @@
 > Mình mới mở miễn phí công cụ tạo Hóa Đơn VietQR này cho anh em Freelancer xài thử luôn. Link mình để dưới comment nhé 👇
 
 **Bình luận 1:**
-> Xem thử mẫu hóa đơn VietQR ở đây: `[LINK_WEB_CUA_BAN]/pay/INV-DEMO-01`
-> Tạo tài khoản làm hóa đơn miễn phí của riêng bạn tại: `[LINK_WEB_CUA_BAN]`
+> Xem thử mẫu hóa đơn VietQR ở đây: `https://cashkit-studio.onrender.com/pay/INV-DEMO-01`
+> Tạo tài khoản làm hóa đơn miễn phí của riêng bạn tại: `https://cashkit-studio.onrender.com`
 
 ---
 
@@ -67,7 +67,7 @@
 > Anh em đăng ký tài khoản miễn phí là có ngay link Affiliate trong mục **Affiliate 35%** để chạy liền, hoặc inbox thẳng Facebook mình hỗ trợ cấp tài khoản trải nghiệm nhé!
 
 **Bình luận 1:**
-> Link đăng ký lấy mã Affiliate 35% miễn phí: `[LINK_WEB_CUA_BAN]/auth?mode=register`
+> Link đăng ký lấy mã Affiliate 35% miễn phí: `https://cashkit-studio.onrender.com/auth?mode=register`
 
 ---
 

@@ -277,7 +277,7 @@ export function createBillingRouter(db: DatabaseSync): Router {
 
   router.get('/plans', (_req, res) => {
     const s = getSettingsMap(db);
-    const bank = getBankByBin(s.bank_bin || '970422');
+    const bank = getBankByBin(s.bank_bin || '970415');
     res.json({
       brandName: s.brand_name || 'CashKit Studio',
       announcement: s.site_announcement || '',
@@ -371,10 +371,10 @@ export function createBillingRouter(db: DatabaseSync): Router {
     const order = db
       .prepare('SELECT * FROM saas_orders WHERE id = ?')
       .get(orderId) as unknown as SaasOrderRow;
-    const bank = getBankByBin(s.bank_bin || '970422');
+    const bank = getBankByBin(s.bank_bin || '970415');
     const vietQrUrl = buildVietQrUrl({
       bankBin: bank.bin,
-      accountNo: s.bank_account_no || '786898989',
+      accountNo: s.bank_account_no || '100889091429',
       accountName: s.bank_account_name || 'TRAN THANH CONG',
       amount: order.final_amount_vnd,
       memo: order.order_code,
@@ -387,7 +387,7 @@ export function createBillingRouter(db: DatabaseSync): Router {
         bin: bank.bin,
         shortName: bank.shortName,
         name: bank.name,
-        accountNo: s.bank_account_no || '786898989',
+        accountNo: s.bank_account_no || '100889091429',
         accountName: s.bank_account_name || 'TRAN THANH CONG',
       },
     });

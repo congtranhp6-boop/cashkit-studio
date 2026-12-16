@@ -62,7 +62,9 @@ describe('CashKit Studio End-to-End API, Paywall, Webhook & Affiliate Suite', ()
     const plans = await api('/api/plans');
     assert.equal(plans.status, 200);
     assert.equal(plans.json.lifetimeVnd, 499000);
-    assert.equal((plans.json.bank as Record<string, unknown>).accountNo, '786898989');
+    assert.equal((plans.json.bank as Record<string, unknown>).bin, '970415');
+    assert.equal((plans.json.bank as Record<string, unknown>).shortName, 'VietinBank');
+    assert.equal((plans.json.bank as Record<string, unknown>).accountNo, '100889091429');
     assert.equal((plans.json.bank as Record<string, unknown>).accountName, 'TRAN THANH CONG');
     assert.equal(plans.json.supportFacebook, 'https://www.facebook.com/thaihoang30');
 

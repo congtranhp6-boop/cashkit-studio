@@ -7,12 +7,12 @@ export interface BankInfo {
 }
 
 export const VIETNAM_BANKS: BankInfo[] = [
+  { bin: '970415', shortName: 'VietinBank', name: 'Ngân hàng Công Thương (VietinBank)' },
   { bin: '970422', shortName: 'MBBank', name: 'Ngân hàng Quân Đội (MB Bank)' },
   { bin: '970436', shortName: 'Vietcombank', name: 'Ngân hàng Ngoại Thương (VCB)' },
   { bin: '970407', shortName: 'Techcombank', name: 'Ngân hàng Kỹ Thương (TCB)' },
   { bin: '970416', shortName: 'ACB', name: 'Ngân hàng Á Châu (ACB)' },
   { bin: '970418', shortName: 'BIDV', name: 'Ngân hàng Đầu Tư & Phát Triển (BIDV)' },
-  { bin: '970415', shortName: 'VietinBank', name: 'Ngân hàng Công Thương (VietinBank)' },
   { bin: '970432', shortName: 'VPBank', name: 'Ngân hàng Việt Nam Thịnh Vượng (VPBank)' },
   { bin: '970423', shortName: 'TPBank', name: 'Ngân hàng Tiên Phong (TPBank)' },
   { bin: '970403', shortName: 'Sacombank', name: 'Ngân hàng Sài Gòn Thương Tín (Sacombank)' },
@@ -26,9 +26,9 @@ export const VIETNAM_BANKS: BankInfo[] = [
 export function getBankByBin(bin: string): BankInfo {
   return (
     VIETNAM_BANKS.find((b) => b.bin === bin) || {
-      bin: bin || '970422',
-      shortName: 'MBBank',
-      name: 'Ngân hàng Quân Đội (MB Bank)',
+      bin: bin || '970415',
+      shortName: 'VietinBank',
+      name: 'Ngân hàng Công Thương (VietinBank)',
     }
   );
 }
@@ -56,8 +56,8 @@ export interface VietQrParams {
 }
 
 export function buildVietQrUrl(params: VietQrParams): string {
-  const bankBin = (params.bankBin || '970422').replace(/[^0-9]/g, '') || '970422';
-  const accountNo = (params.accountNo || '786898989').replace(/[^a-zA-Z0-9]/g, '');
+  const bankBin = (params.bankBin || '970415').replace(/[^0-9]/g, '') || '970415';
+  const accountNo = (params.accountNo || '100889091429').replace(/[^a-zA-Z0-9]/g, '');
   const template = params.template || 'compact2';
   const qs = new URLSearchParams();
   if (params.amount && params.amount > 0) {

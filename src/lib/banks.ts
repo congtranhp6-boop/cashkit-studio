@@ -5,12 +5,12 @@ export interface BankOption {
 }
 
 export const VIETNAM_BANKS: BankOption[] = [
+  { bin: '970415', shortName: 'VietinBank', name: 'VietinBank (Ngân hàng Công Thương)' },
   { bin: '970422', shortName: 'MBBank', name: 'MB Bank (Quân Đội)' },
   { bin: '970436', shortName: 'Vietcombank', name: 'Vietcombank (VCB)' },
   { bin: '970407', shortName: 'Techcombank', name: 'Techcombank (TCB)' },
   { bin: '970416', shortName: 'ACB', name: 'ACB (Á Châu)' },
   { bin: '970418', shortName: 'BIDV', name: 'BIDV' },
-  { bin: '970415', shortName: 'VietinBank', name: 'VietinBank' },
   { bin: '970432', shortName: 'VPBank', name: 'VPBank' },
   { bin: '970423', shortName: 'TPBank', name: 'TPBank' },
   { bin: '970403', shortName: 'Sacombank', name: 'Sacombank' },
@@ -22,7 +22,7 @@ export const VIETNAM_BANKS: BankOption[] = [
 ];
 
 export function getBankName(bin: string): string {
-  return VIETNAM_BANKS.find((b) => b.bin === bin)?.shortName || bin || 'MBBank';
+  return VIETNAM_BANKS.find((b) => b.bin === bin)?.shortName || bin || 'VietinBank';
 }
 
 export function formatVnd(amount: number | null | undefined): string {

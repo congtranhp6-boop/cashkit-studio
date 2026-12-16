@@ -196,7 +196,7 @@ export function createStoreRouter(db: DatabaseSync): Router {
       (b.social_facebook ?? current.social_facebook).trim(),
       (b.social_zalo ?? current.social_zalo).trim(),
       (b.social_website ?? current.social_website).trim(),
-      (b.bank_bin ?? current.bank_bin).trim() || '970422',
+      (b.bank_bin ?? current.bank_bin).trim() || '970415',
       (b.bank_account_no ?? current.bank_account_no).trim(),
       (b.bank_account_name ?? current.bank_account_name).trim().toUpperCase(),
       Date.now(),
@@ -503,8 +503,8 @@ export function createStoreRouter(db: DatabaseSync): Router {
     );
 
     const settings = getSettingsMap(db);
-    const bankBin = profile.bank_bin || settings.bank_bin || '970422';
-    const bankAccountNo = profile.bank_account_no || settings.bank_account_no || '786898989';
+    const bankBin = profile.bank_bin || settings.bank_bin || '970415';
+    const bankAccountNo = profile.bank_account_no || settings.bank_account_no || '100889091429';
     const bankAccountName = profile.bank_account_name || settings.bank_account_name || 'TRAN THANH CONG';
     const bank = getBankByBin(bankBin);
 
@@ -562,8 +562,8 @@ export function createStoreRouter(db: DatabaseSync): Router {
       .prepare('SELECT * FROM store_profiles WHERE user_id = ?')
       .get(order.store_user_id) as unknown as StoreProfileRow;
     const settings = getSettingsMap(db);
-    const bankBin = profile?.bank_bin || settings.bank_bin || '970422';
-    const bankAccountNo = profile?.bank_account_no || settings.bank_account_no || '786898989';
+    const bankBin = profile?.bank_bin || settings.bank_bin || '970415';
+    const bankAccountNo = profile?.bank_account_no || settings.bank_account_no || '100889091429';
     const bankAccountName = profile?.bank_account_name || settings.bank_account_name || 'TRAN THANH CONG';
 
     res.json({

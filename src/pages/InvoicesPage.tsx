@@ -56,8 +56,8 @@ export function InvoicesPage() {
   const [dueDate, setDueDate] = useState('');
   const [discountPct, setDiscountPct] = useState(0);
   const [taxPct, setTaxPct] = useState(0);
-  const [bankBin, setBankBin] = useState(user?.bank_bin || '970422');
-  const [bankAcc, setBankAcc] = useState(user?.bank_account_no || '786898989');
+  const [bankBin, setBankBin] = useState(user?.bank_bin || '970415');
+  const [bankAcc, setBankAcc] = useState(user?.bank_account_no || '100889091429');
   const [bankName, setBankName] = useState(user?.bank_account_name || user?.name?.toUpperCase() || '');
   const [notes, setNotes] = useState('Vui lòng giữ đúng nội dung chuyển khoản để xác nhận tự động.');
   const [items, setItems] = useState<InvoiceItem[]>([

@@ -134,7 +134,7 @@ export function createAffiliateRouter(db: DatabaseSync): Router {
     }
     const cleanAcc = (bank_account_no || req.user!.bank_account_no || '').trim();
     const cleanName = (bank_account_name || req.user!.bank_account_name || '').trim().toUpperCase();
-    const cleanBin = (bank_bin || req.user!.bank_bin || '970422').trim();
+    const cleanBin = (bank_bin || req.user!.bank_bin || '970415').trim();
 
     if (!cleanAcc || !cleanName) {
       res.status(400).json({ error: 'Vui lòng nhập đầy đủ số tài khoản và tên chủ tài khoản nhận tiền.' });

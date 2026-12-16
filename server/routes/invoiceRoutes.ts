@@ -128,12 +128,12 @@ export function createInvoiceRouter(db: DatabaseSync): Router {
     const total = Math.round(afterDiscount * (1 + taxPct / 100));
 
     const settings = getSettingsMap(db);
-    const bankBin = (body.bank_bin || req.user!.bank_bin || settings.bank_bin || '970422').trim();
+    const bankBin = (body.bank_bin || req.user!.bank_bin || settings.bank_bin || '970415').trim();
     const bankAccountNo = (
       body.bank_account_no ||
       req.user!.bank_account_no ||
       settings.bank_account_no ||
-      '786898989'
+      '100889091429'
     ).trim();
     const bankAccountName = (
       body.bank_account_name ||

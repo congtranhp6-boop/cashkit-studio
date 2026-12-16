@@ -59,7 +59,7 @@ async function main() {
     app.listen(PORT, '127.0.0.1', () => {
       console.log(`\n⚡ CashKit Studio đang chạy nội bộ tại: http://localhost:${PORT}`);
       console.log(`   - Chế độ DEMO_MODE: ${process.env.DEMO_MODE === 'false' ? 'TẮT (KIẾM TIỀN THẬT)' : 'BẬT'}`);
-      console.log(`   - Ngân hàng nhận VietQR: MB Bank 786898989 (TRAN THANH CONG)\n`);
+      console.log(`   - Ngân hàng nhận VietQR: VietinBank 100889091429 (TRAN THANH CONG)\n`);
       resolve();
     });
   });

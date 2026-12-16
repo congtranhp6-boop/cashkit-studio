@@ -389,7 +389,7 @@ export function AdminPage() {
             <div>
               <label className="mb-1 block text-xs text-slate-400">Ngân hàng nhận tiền</label>
               <select
-                value={formSettings.bank_bin || '970422'}
+                value={formSettings.bank_bin || '970415'}
                 onChange={(e) => setFormSettings({ ...formSettings, bank_bin: e.target.value })}
                 className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-white"
               >

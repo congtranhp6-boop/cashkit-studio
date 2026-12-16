@@ -60,7 +60,7 @@ export function createDatabase(customPath?: string): DatabaseSync {
       ref_code TEXT NOT NULL UNIQUE,
       referred_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
       referral_clicks INTEGER NOT NULL DEFAULT 0,
-      bank_bin TEXT NOT NULL DEFAULT '970422',
+      bank_bin TEXT NOT NULL DEFAULT '970415',
       bank_account_no TEXT NOT NULL DEFAULT '',
       bank_account_name TEXT NOT NULL DEFAULT '',
       created_at INTEGER NOT NULL
@@ -133,7 +133,7 @@ export function createDatabase(customPath?: string): DatabaseSync {
       tax_pct REAL NOT NULL DEFAULT 0,
       subtotal_vnd INTEGER NOT NULL DEFAULT 0,
       total_vnd INTEGER NOT NULL DEFAULT 0,
-      bank_bin TEXT NOT NULL DEFAULT '970422',
+      bank_bin TEXT NOT NULL DEFAULT '970415',
       bank_account_no TEXT NOT NULL DEFAULT '',
       bank_account_name TEXT NOT NULL DEFAULT '',
       notes TEXT NOT NULL DEFAULT '',
@@ -157,7 +157,7 @@ export function createDatabase(customPath?: string): DatabaseSync {
       social_facebook TEXT NOT NULL DEFAULT '',
       social_zalo TEXT NOT NULL DEFAULT '',
       social_website TEXT NOT NULL DEFAULT '',
-      bank_bin TEXT NOT NULL DEFAULT '970422',
+      bank_bin TEXT NOT NULL DEFAULT '970415',
       bank_account_no TEXT NOT NULL DEFAULT '',
       bank_account_name TEXT NOT NULL DEFAULT '',
       views_count INTEGER NOT NULL DEFAULT 0,
@@ -267,8 +267,8 @@ export function createDatabase(customPath?: string): DatabaseSync {
 function seedInitialData(db: DatabaseSync): void {
   const defaultSettings: Record<string, string> = {
     brand_name: 'CashKit Studio',
-    bank_bin: '970422',
-    bank_account_no: '786898989',
+    bank_bin: '970415',
+    bank_account_no: '100889091429',
     bank_account_name: 'TRAN THANH CONG',
     support_facebook: 'https://www.facebook.com/thaihoang30',
     pro_monthly_vnd: '99000',
@@ -285,6 +285,17 @@ function seedInitialData(db: DatabaseSync): void {
 
   for (const [k, v] of Object.entries(defaultSettings)) {
     db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)').run(k, v);
+  }
+
+  // Migrate legacy MB Bank 786898989 rows to VietinBank 100889091429 if present
+  const existingAcc = getSetting(db, 'bank_account_no', '');
+  if (existingAcc === '786898989') {
+    setSetting(db, 'bank_bin', '970415');
+    setSetting(db, 'bank_account_no', '100889091429');
+    setSetting(db, 'bank_account_name', 'TRAN THANH CONG');
+    db.prepare(`UPDATE users SET bank_bin = '970415', bank_account_no = '100889091429', bank_account_name = 'TRAN THANH CONG' WHERE bank_account_no = '786898989'`).run();
+    db.prepare(`UPDATE store_profiles SET bank_bin = '970415', bank_account_no = '100889091429', bank_account_name = 'TRAN THANH CONG' WHERE bank_account_no = '786898989'`).run();
+    db.prepare(`UPDATE invoices SET bank_bin = '970415', bank_account_no = '100889091429', bank_account_name = 'TRAN THANH CONG' WHERE bank_account_no = '786898989'`).run();
   }
 
   // Always sync Admin password from ADMIN_PASSWORD env var if provided (secure for public GitHub repos)
@@ -306,7 +317,7 @@ function seedInitialData(db: DatabaseSync): void {
   const adminInsert = db
     .prepare(
       `INSERT INTO users (email, password_hash, name, handle, role, plan, ref_code, referral_clicks, bank_bin, bank_account_no, bank_account_name, created_at)
-       VALUES (?, ?, ?, ?, 'admin', 'lifetime', 'CASHKIT', 148, '970422', '786898989', 'TRAN THANH CONG', ?)`
+       VALUES (?, ?, ?, ?, 'admin', 'lifetime', 'CASHKIT', 148, '970415', '100889091429', 'TRAN THANH CONG', ?)`
     )
     .run('admin@cashkit.vn', adminHash, 'Trần Thành Công', 'cashkit', now - 14 * 86400000);
   const adminId = Number(adminInsert.lastInsertRowid);
@@ -333,7 +344,7 @@ function seedInitialData(db: DatabaseSync): void {
      'Tổng hợp bộ công cụ, Prompt AI và bảng tính lợi nhuận giúp anh em bán hàng Shopee/TikTok & kiếm tiền sản phẩm số tự động 24/7. Cần hỗ trợ cứ nhắn trực tiếp Facebook bên dưới!',
      '⚡', 'emerald', 'Nhận miễn phí Checklist 30 Ngày Xây Hệ Thống Bán Sản Phẩm Số',
      '', 'https://www.facebook.com/thaihoang30', '', '',
-     '970422', '786898989', 'TRAN THANH CONG', 1284, ?)`
+     '970415', '100889091429', 'TRAN THANH CONG', 1284, ?)`
   ).run(adminId, now);
 
   // Seller Demo Bio-Store (/u/minhshop)
@@ -406,7 +417,7 @@ function seedInitialData(db: DatabaseSync): void {
      VALUES
      (?, 'INV-DEMO-01', 'CKIDEMO2026', 'HD-2026-001', 'Báo Giá Gói Tăng Trưởng Gian Hàng Shopee & TikTok',
       'Công Ty TNHH Thương Mại An Phát', 'anphat.store@gmail.com', '0912 345 678',
-      ?, 10, 0, 2500000, 2250000, '970422', '786898989', 'TRAN THANH CONG',
+      ?, 10, 0, 2500000, 2250000, '970415', '100889091429', 'TRAN THANH CONG',
       'Vui lòng quét mã VietQR hoặc giữ nguyên nội dung chuyển khoản CKIDEMO2026 để hệ thống xác nhận tự động trong 30 giây.',
       '2026-12-30', 'unpaid', ?)`
   ).run(adminId, demoItems, now - 86400000);
