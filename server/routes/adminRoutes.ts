@@ -148,7 +148,7 @@ export function createAdminRouter(db: DatabaseSync): Router {
 
   router.post('/admin/simulate-webhook', (req, res) => {
     const { orderCode, amount } = req.body as { orderCode?: string; amount?: number };
-    const cleanCode = (orderCode || '').trim().toUpperCase();
+    const cleanCode = (orderCode || '').trim().toUpperCase().replace(/^SEVQR\s+/, '');
     if (!cleanCode) {
       res.status(400).json({ error: 'Vui lòng nhập mã đơn hàng (CKP..., CKS... hoặc CKI...).' });
       return;
@@ -175,7 +175,7 @@ export function createAdminRouter(db: DatabaseSync): Router {
 
     const matched = processBankTransactions(db, [
       {
-        description: `MBVCB.SIMULATE.${cleanCode} THANH TOAN`,
+        description: `SEVQR ${cleanCode} THANH TOAN`,
         amount: resolvedAmount,
         reference: `SEPAY-SIM-${Date.now()}`,
       },

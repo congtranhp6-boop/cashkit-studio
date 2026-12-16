@@ -25,6 +25,7 @@ interface CheckoutOrderResp {
     coupon_code: string | null;
     status: 'pending' | 'paid' | 'cancelled';
   };
+  transferMemo?: string;
   vietQrUrl: string;
   bank: {
     bin: string;
@@ -356,7 +357,7 @@ export function UpgradeModal() {
               accountNo={checkoutData.bank.accountNo}
               accountName={checkoutData.bank.accountName}
               amountVnd={checkoutData.order.final_amount_vnd}
-              memo={checkoutData.order.order_code}
+              memo={checkoutData.transferMemo || checkoutData.order.order_code}
             />
 
             {error && <p className="text-sm text-rose-400">{error}</p>}

@@ -28,6 +28,7 @@ interface PublicInvoiceData {
     paid_at: number | null;
     created_at: number;
     bank: { shortName: string; name: string };
+    transferMemo?: string;
     vietQrUrl: string;
   };
   seller: { name: string; handle: string; refCode: string } | null;
@@ -210,7 +211,7 @@ export function PublicInvoicePage() {
                 accountNo={invoice.bank_account_no}
                 accountName={invoice.bank_account_name}
                 amountVnd={invoice.total_vnd}
-                memo={invoice.payment_code}
+                memo={invoice.transferMemo || invoice.payment_code}
               />
 
               <form onSubmit={handleNotify} className="no-print flex flex-col gap-2 sm:flex-row">

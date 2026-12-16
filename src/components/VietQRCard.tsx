@@ -23,6 +23,14 @@ export function VietQRCard({
 }: VietQRCardProps) {
   const [copiedField, setCopiedField] = useState<string>('');
 
+  // Belt-and-suspenders: VietinBank on SePay requires transfer descriptions to begin with "SEVQR "
+  const displayMemo =
+    bankShortName.toLowerCase().includes('vietin') &&
+    memo.trim() &&
+    !memo.trim().toUpperCase().startsWith('SEVQR')
+      ? `SEVQR ${memo.trim().toUpperCase()}`
+      : memo;
+
   const copyText = async (label: string, text: string) => {
     try {
       await navigator.clipboard.writeText(text);
@@ -104,11 +112,11 @@ export function VietQRCard({
           <div className="flex items-center justify-between rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2">
             <div>
               <p className="text-[11px] text-amber-300">Nội dung chuyển khoản (Bắt buộc giữ đúng)</p>
-              <p className="font-mono text-base font-extrabold tracking-wide text-amber-200">{memo}</p>
+              <p className="font-mono text-base font-extrabold tracking-wide text-amber-200">{displayMemo}</p>
             </div>
             <button
               type="button"
-              onClick={() => copyText('memo', memo)}
+              onClick={() => copyText('memo', displayMemo)}
               className="inline-flex items-center gap-1 rounded-lg bg-amber-500 px-2.5 py-1.5 text-xs font-bold text-slate-950 hover:bg-amber-400"
             >
               {copiedField === 'memo' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}

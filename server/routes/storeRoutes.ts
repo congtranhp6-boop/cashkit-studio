@@ -3,7 +3,7 @@ import { Router } from 'express';
 import type { DatabaseSync } from 'node:sqlite';
 import { isPaidPlan, requireAuth, type AuthedRequest, type UserRow } from '../auth.ts';
 import { getSettingsMap } from '../db.ts';
-import { buildVietQrUrl, generateCode, getBankByBin } from '../vietqr.ts';
+import { buildVietQrUrl, formatTransferMemoForBank, generateCode, getBankByBin } from '../vietqr.ts';
 import { getDigitalProductFile } from '../digitalProducts.ts';
 import { settleStoreOrder } from './billingRoutes.ts';
 
@@ -512,16 +512,18 @@ export function createStoreRouter(db: DatabaseSync): Router {
       .prepare('SELECT * FROM store_orders WHERE id = ?')
       .get(Number(ins.lastInsertRowid)) as unknown as StoreOrderRow;
 
+    const transferMemo = formatTransferMemoForBank(bankBin, order.order_code);
     const vietQrUrl = buildVietQrUrl({
       bankBin,
       accountNo: bankAccountNo,
       accountName: bankAccountName,
       amount: order.amount_vnd,
-      memo: order.order_code,
+      memo: transferMemo,
     });
 
     res.status(201).json({
       order,
+      transferMemo,
       product: {
         id: product.id,
         title: product.title,
@@ -566,8 +568,10 @@ export function createStoreRouter(db: DatabaseSync): Router {
     const bankAccountNo = profile?.bank_account_no || settings.bank_account_no || '100889091429';
     const bankAccountName = profile?.bank_account_name || settings.bank_account_name || 'TRAN THANH CONG';
 
+    const transferMemo = formatTransferMemoForBank(bankBin, order.order_code);
     res.json({
       order,
+      transferMemo,
       product: {
         id: product.id,
         title: product.title,
@@ -579,7 +583,7 @@ export function createStoreRouter(db: DatabaseSync): Router {
         accountNo: bankAccountNo,
         accountName: bankAccountName,
         amount: order.amount_vnd,
-        memo: order.order_code,
+        memo: transferMemo,
       }),
       delivery:
         order.status === 'paid'

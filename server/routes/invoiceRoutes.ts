@@ -2,7 +2,7 @@ import { Router } from 'express';
 import type { DatabaseSync } from 'node:sqlite';
 import { requireAuth, type AuthedRequest } from '../auth.ts';
 import { getSettingsMap } from '../db.ts';
-import { buildVietQrUrl, generateCode, getBankByBin } from '../vietqr.ts';
+import { buildVietQrUrl, formatTransferMemoForBank, generateCode, getBankByBin } from '../vietqr.ts';
 
 export interface InvoiceItem {
   name: string;
@@ -46,17 +46,19 @@ function formatInvoice(row: InvoiceRow) {
     items = [];
   }
   const bank = getBankByBin(row.bank_bin);
+  const transferMemo = formatTransferMemoForBank(row.bank_bin, row.payment_code);
   const vietQrUrl = buildVietQrUrl({
     bankBin: row.bank_bin,
     accountNo: row.bank_account_no,
     accountName: row.bank_account_name,
     amount: row.total_vnd,
-    memo: row.payment_code,
+    memo: transferMemo,
   });
   return {
     ...row,
     items,
     bank,
+    transferMemo,
     vietQrUrl,
   };
 }

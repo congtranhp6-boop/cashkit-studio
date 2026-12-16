@@ -163,7 +163,18 @@ describe('CashKit Studio End-to-End API, Paywall, Webhook & Affiliate Suite', ()
     assert.ok(saasOrderCode.startsWith('CKP'));
     assert.equal(order.final_amount_vnd, 249500);
     assert.equal(order.status, 'pending');
-    assert.ok(String(checkout.json.vietQrUrl).includes('img.vietqr.io'));
+    assert.equal(checkout.json.transferMemo, `SEVQR ${saasOrderCode}`);
+    assert.ok(String(checkout.json.vietQrUrl).startsWith('https://qr.sepay.vn/img?'));
+    assert.ok(String(checkout.json.vietQrUrl).includes('bank=VietinBank'));
+    assert.ok(String(checkout.json.vietQrUrl).includes('SEVQR'));
+
+    // Also verify seeded public invoice uses SePay QR + SEVQR transferMemo
+    const pubInv = await api('/api/public/invoices/INV-DEMO-01');
+    assert.equal(pubInv.status, 200);
+    const invObj = pubInv.json.invoice as Record<string, unknown>;
+    assert.equal(invObj.transferMemo, 'SEVQR CKIDEMO2026');
+    assert.ok(String(invObj.vietQrUrl).startsWith('https://qr.sepay.vn/img?'));
+    assert.ok(String(invObj.vietQrUrl).includes('SEVQR'));
   });
 
   it('5. Rejects bad webhook secret (401), processes SePay webhook idempotently, unlocks plan & credits 35% affiliate commission', async () => {
@@ -181,10 +192,10 @@ describe('CashKit Studio End-to-End API, Paywall, Webhook & Affiliate Suite', ()
       headers: { Authorization: `Apikey ${webhookSecret}` },
       body: {
         id: 888001,
-        gateway: 'MBBank',
+        gateway: 'VietinBank',
         transferType: 'in',
         transferAmount: 249500,
-        content: `MBVCB.99999.${saasOrderCode} NANG CAP LIFETIME`,
+        content: `SEVQR ${saasOrderCode} NANG CAP LIFETIME`,
         referenceCode: 'FT2612160001',
       },
     });
@@ -259,6 +270,9 @@ describe('CashKit Studio End-to-End API, Paywall, Webhook & Affiliate Suite', ()
     assert.equal(checkout.status, 201);
     storeOrderCode = String((checkout.json.order as Record<string, unknown>).order_code);
     assert.ok(storeOrderCode.startsWith('CKS'));
+    assert.equal(checkout.json.transferMemo, `SEVQR ${storeOrderCode}`);
+    assert.ok(String(checkout.json.vietQrUrl).startsWith('https://qr.sepay.vn/img?'));
+    assert.ok(String(checkout.json.vietQrUrl).includes('SEVQR'));
     assert.equal(checkout.json.delivery, null, 'Delivery MUST be null before payment');
 
     // Poll before payment -> still null & download endpoint MUST return 402
@@ -275,7 +289,7 @@ describe('CashKit Studio End-to-End API, Paywall, Webhook & Affiliate Suite', ()
       body: {
         transferType: 'in',
         transferAmount: paidProduct.price_vnd,
-        content: `VCB ${storeOrderCode}`,
+        content: `SEVQR ${storeOrderCode}`,
       },
     });
     assert.equal(wh.status, 200);

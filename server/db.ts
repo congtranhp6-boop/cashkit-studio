@@ -418,7 +418,7 @@ function seedInitialData(db: DatabaseSync): void {
      (?, 'INV-DEMO-01', 'CKIDEMO2026', 'HD-2026-001', 'Báo Giá Gói Tăng Trưởng Gian Hàng Shopee & TikTok',
       'Công Ty TNHH Thương Mại An Phát', 'anphat.store@gmail.com', '0912 345 678',
       ?, 10, 0, 2500000, 2250000, '970415', '100889091429', 'TRAN THANH CONG',
-      'Vui lòng quét mã VietQR hoặc giữ nguyên nội dung chuyển khoản CKIDEMO2026 để hệ thống xác nhận tự động trong 30 giây.',
+      'Vui lòng quét mã VietQR hoặc giữ nguyên nội dung chuyển khoản SEVQR CKIDEMO2026 để hệ thống xác nhận tự động trong 30 giây.',
       '2026-12-30', 'unpaid', ?)`
   ).run(adminId, demoItems, now - 86400000);
 

@@ -63,6 +63,7 @@ interface StoreCheckoutState {
   };
   product: { title: string; cover_emoji: string };
   bank: { shortName: string; accountNo: string; accountName: string };
+  transferMemo?: string;
   vietQrUrl: string;
   delivery: { url: string; note: string } | null;
 }
@@ -456,7 +457,7 @@ export function PublicStorePage() {
                   accountNo={checkout.bank.accountNo}
                   accountName={checkout.bank.accountName}
                   amountVnd={checkout.order.amount_vnd}
-                  memo={checkout.order.order_code}
+                  memo={checkout.transferMemo || checkout.order.order_code}
                 />
                 {data.profile.social_facebook && (
                   <a

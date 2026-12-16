@@ -46,6 +46,16 @@ export function sanitizeTransferMemo(memo: string): string {
     .slice(0, 50);
 }
 
+export function formatTransferMemoForBank(bankBin: string, rawMemo: string): string {
+  const clean = sanitizeTransferMemo(rawMemo || '');
+  if (!clean) return bankBin === '970415' ? 'SEVQR THANH TOAN' : '';
+  // VietinBank on SePay strictly requires every transfer description to begin with "SEVQR"
+  if (bankBin === '970415' && !clean.startsWith('SEVQR')) {
+    return `SEVQR ${clean}`.slice(0, 50);
+  }
+  return clean;
+}
+
 export interface VietQrParams {
   bankBin: string;
   accountNo: string;
@@ -57,20 +67,23 @@ export interface VietQrParams {
 
 export function buildVietQrUrl(params: VietQrParams): string {
   const bankBin = (params.bankBin || '970415').replace(/[^0-9]/g, '') || '970415';
+  const bankInfo = getBankByBin(bankBin);
   const accountNo = (params.accountNo || '100889091429').replace(/[^a-zA-Z0-9]/g, '');
-  const template = params.template || 'compact2';
+  const sepayTemplate = params.template === 'qr_only' ? 'qronly' : 'compact';
+  const effectiveMemo = formatTransferMemoForBank(bankBin, params.memo || '');
+
+  // Use SePay's official QR generator (recommended by SePay for VietinBank real-time balance webhooks)
   const qs = new URLSearchParams();
+  qs.set('acc', accountNo);
+  qs.set('bank', bankInfo.shortName);
   if (params.amount && params.amount > 0) {
     qs.set('amount', String(Math.round(params.amount)));
   }
-  if (params.memo) {
-    qs.set('addInfo', sanitizeTransferMemo(params.memo));
+  if (effectiveMemo) {
+    qs.set('des', effectiveMemo);
   }
-  if (params.accountName) {
-    qs.set('accountName', sanitizeTransferMemo(params.accountName));
-  }
-  const query = qs.toString();
-  return `https://img.vietqr.io/image/${bankBin}-${accountNo}-${template}.png${query ? `?${query}` : ''}`;
+  qs.set('template', sepayTemplate);
+  return `https://qr.sepay.vn/img?${qs.toString()}`;
 }
 
 const ALPHANUM = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';

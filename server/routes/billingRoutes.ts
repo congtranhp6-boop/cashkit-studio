@@ -8,7 +8,7 @@ import {
   type UserRow,
 } from '../auth.ts';
 import { getSetting, getSettingsMap } from '../db.ts';
-import { buildVietQrUrl, generateCode, getBankByBin } from '../vietqr.ts';
+import { buildVietQrUrl, formatTransferMemoForBank, generateCode, getBankByBin } from '../vietqr.ts';
 
 interface CouponRow {
   id: number;
@@ -372,16 +372,18 @@ export function createBillingRouter(db: DatabaseSync): Router {
       .prepare('SELECT * FROM saas_orders WHERE id = ?')
       .get(orderId) as unknown as SaasOrderRow;
     const bank = getBankByBin(s.bank_bin || '970415');
+    const transferMemo = formatTransferMemoForBank(bank.bin, order.order_code);
     const vietQrUrl = buildVietQrUrl({
       bankBin: bank.bin,
       accountNo: s.bank_account_no || '100889091429',
       accountName: s.bank_account_name || 'TRAN THANH CONG',
       amount: order.final_amount_vnd,
-      memo: order.order_code,
+      memo: transferMemo,
     });
 
     res.status(201).json({
       order,
+      transferMemo,
       vietQrUrl,
       bank: {
         bin: bank.bin,

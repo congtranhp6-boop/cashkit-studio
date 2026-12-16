@@ -22,6 +22,7 @@ interface InvoiceRecord {
   id: number;
   slug: string;
   payment_code: string;
+  transferMemo?: string;
   invoice_number: string;
   title: string;
   client_name: string;
@@ -395,7 +396,7 @@ export function InvoicesPage() {
                       ? 'Khách Báo Đã CK'
                       : 'Chờ Thanh Toán'}
                   </span>
-                  <span className="font-mono text-[11px] text-amber-300/90">Mã CK: {inv.payment_code}</span>
+                  <span className="font-mono text-[11px] text-amber-300/90">Mã CK: {inv.transferMemo || inv.payment_code}</span>
                 </div>
                 <h3 className="text-base font-bold text-white">{inv.title}</h3>
                 <p className="text-xs text-slate-400">
